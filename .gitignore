@@ -1,0 +1,37 @@
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+.local/
+secrets/
+*.pem
+*.key
+
+# Local database & data
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local Windows client configs
+clients/windows_aw_sync/config.json
+clients/windows_aw_sync/sync_state.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
