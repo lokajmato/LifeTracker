@@ -125,7 +125,10 @@ Instead of forcing rigid administrative/personal buckets upfront, V1 starts with
 
 ### Projects
 
-Projects are dynamic and created automatically or on user confirmation, each linked to a `domain_id` (e.g., `Dolný Kubín` → `client_work`, `LifeTracker` → `personal_projects`). Each project can optionally be linked to one or more `known_places` (factory addresses) and PC window title keywords (e.g., `Kubin`, `Linka4`).
+Projects are dynamic and created automatically or on user confirmation, each linked to a `domain_id` (e.g., `Fontána – Kaliaca pec` → `client_work`, `LifeTracker` → `personal_projects`).
+
+- **Recommended Naming & Rich Context:** Keep project `name` short and unambiguous (`Client – Short subject`, e.g., `Fontána – Kaliaca pec`), group concurrent projects at the same customer under a shared `client_name` (e.g., `Fontána`), store detailed engineering context in `projects.notes` (fed into Gemini's prompt context so the user never has to repeat project codes), and optionally attach PC window-title hints in `keywords_json`.
+- **Physical Site vs. Project Mapping:** Industrial facilities saved in `known_places` (`place_type = 'client_site'`, recommended `radius_m = 300–400 m` for factory halls) represent physical locations rather than single projects. If that client has only one active project, Gemini assumes it automatically from the stay-point; if multiple active projects run concurrently at the same plant, Gemini asks briefly which project(s) the user worked on.
 
 ### Layer 2: Adaptive Work Categories (`work_categories` table)
 

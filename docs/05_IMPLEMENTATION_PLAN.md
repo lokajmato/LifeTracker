@@ -58,14 +58,16 @@ LifeTracker/
     ├── test_smoke.py
     ├── test_ingest_security.py
     ├── test_location_processor.py
+    ├── test_pc_and_garmin.py
     ├── test_sanitizer_prompt_defense.py
     ├── test_ai_tools.py
+    ├── test_agent_bot_scheduler.py
     └── test_trend_analyzer.py
 ```
 
 ---
 
-## Phase 0 — Repository Bootstrap, Git & Environment Setup
+## Phase 0 — Repository Bootstrap, Git & Environment Setup (Completed)
 
 ### Tasks
 
@@ -83,7 +85,7 @@ LifeTracker/
 
 ---
 
-## Phase 1 — Core Backend, SQLite Database & Write-Only Ingest API
+## Phase 1 — Core Backend, SQLite Database & Write-Only Ingest API (Completed)
 
 ### Tasks
 
@@ -104,7 +106,7 @@ LifeTracker/
 
 ---
 
-## Phase 2 — Telemetry Processors, Garmin Sync & Windows Client
+## Phase 2 — Telemetry Processors, Garmin Sync & Windows Client (Completed)
 
 ### Tasks
 
@@ -128,7 +130,7 @@ LifeTracker/
 
 ---
 
-## Phase 3 — Gemini 4 Hydrogen Agent, Prompt Defense & Telegram Bot
+## Phase 3 — Gemini 4 Hydrogen Agent, Prompt Defense & Telegram Bot (Completed)
 
 ### Tasks
 
@@ -213,4 +215,5 @@ After 7 days of real usage:
 
 - Review server RAM/swap stability (`free -h`, `docker stats`).
 - Fine-tune stay-point radius/duration thresholds (e.g., factory halls with GPS drift) if needed.
+- Optionally add Google Places API (New) `searchNearby` fallback (strict Pro `FieldMask`, cached in `geocoding_cache`) only if unmapped new client plants frequently need automatic company names on first visit.
 - Refine Slovak AI tone, project keywords, and review the first Sunday adaptive categorization proposals.

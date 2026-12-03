@@ -118,6 +118,7 @@ To eliminate the risk of unauthorized data exfiltration over HTTP:
       return  # Silently drop without reply
   ```
 - Voice messages downloaded from Telegram are processed in memory or deleted immediately from `/tmp` after sending to Gemini.
+- Suppress `httpx` / `httpx2` / `httpcore` loggers to `WARNING` in `app/main.py` so full Telegram Bot API request URLs (which contain `TELEGRAM_BOT_TOKEN`) are never written to stdout logs.
 
 ---
 

@@ -70,6 +70,7 @@ Free time / personal places (`known_places.place_type = 'personal'`) and PC brow
   - **Do NOT** set custom `temperature`, `top_p`, or `top_k` (ignored by the model).
 - **Voice Messages:** Pass Telegram OGG/OPUS voice notes directly to `gemini-4-hydrogen` multimodally via `google-genai` (no external Whisper/STT service needed).
 - **Structured Actions:** All database queries and writes invoked by the AI must go through strictly typed `pydantic`-validated Function Calling tools.
+- **Tool Loop Role Requirement:** When returning `Part.from_function_response(...)` back to Gemini Developer API via `google-genai`, wrap it in `Content(role="user", ...)` (not `role="tool"`, which raises HTTP 400) and append `response.candidates[0].content` verbatim so thought signatures are preserved.
 
 ---
 
