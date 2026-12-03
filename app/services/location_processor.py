@@ -230,7 +230,13 @@ async def reverse_geocode_cached(
     try:
         response = await http_client.get(
             NOMINATIM_URL,
-            params={"format": "jsonv2", "lat": f"{lat:.6f}", "lon": f"{lon:.6f}"},
+            params={
+                "format": "jsonv2",
+                "lat": f"{lat:.6f}",
+                "lon": f"{lon:.6f}",
+                "zoom": "18",
+                "addressdetails": "1",
+            },
             headers={"User-Agent": NOMINATIM_USER_AGENT},
             timeout=10.0,
         )
