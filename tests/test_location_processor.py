@@ -1,0 +1,136 @@
+"""Phase 2 unit tests for GPS stay-point clustering, travel detection, and Nominatim cache."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+
+from app.db.connection import init_db
+from app.services.location_processor import (
+    GPSPoint,
+    cluster_day_points,
+    haversine_meters,
+    process_day_locations,
+)
+
+
+def _pt(ts: datetime, lat: float, lon: float, acc: float | None = 10.0) -> GPSPoint:
+    return GPSPoint(
+        recorded_at=ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ts=ts,
+        lat=lat,
+        lon=lon,
+        accuracy_m=acc,
+    )
+
+
+def test_haversine_and_clustering_stays_and_travel() -> None:
+    """Cluster stays (>=15m within 150m), filter noisy points, and detect travel."""
+    base = datetime(2026, 12, 2, 7, 0, 0, tzinfo=UTC)
+    home_lat, home_lon = 49.2230, 18.7394
+    kubin_lat, kubin_lon = 49.2098, 19.2994
+
+    points = [
+        # Noisy point (> 150m accuracy) must be ignored
+        _pt(base, 48.0, 17.0, acc=500.0),
+        # Stay 1 at home (20 min)
+        _pt(base + timedelta(minutes=1), home_lat, home_lon),
+        _pt(base + timedelta(minutes=10), home_lat + 0.0002, home_lon + 0.0002),
+        _pt(base + timedelta(minutes=21), home_lat - 0.0001, home_lon),
+        # Mid-drive point
+        _pt(base + timedelta(minutes=45), 49.2150, 19.0100),
+        # Stay 2 in Dolny Kubin (2h)
+        _pt(base + timedelta(minutes=65), kubin_lat, kubin_lon),
+        _pt(base + timedelta(minutes=120), kubin_lat + 0.0003, kubin_lon),
+        _pt(base + timedelta(minutes=185), kubin_lat, kubin_lon - 0.0002),
+    ]
+
+    segments = cluster_day_points(points)
+    stays = [s for s in segments if s.segment_type == "stay"]
+    travels = [s for s in segments if s.segment_type == "travel"]
+
+    assert len(stays) == 2
+    assert stays[0].duration_minutes == 20
+    assert stays[1].duration_minutes == 120
+    assert haversine_meters(stays[0].center_lat or 0, stays[0].center_lon or 0, home_lat, home_lon) < 50
+
+    assert len(travels) == 1
+    assert travels[0].duration_minutes == 44
+    assert (travels[0].distance_km or 0) > 35.0
+
+
+async def test_process_day_locations_known_places_personal_and_nominatim_cache(
+    tmp_path: Path,
+) -> None:
+    """Match known_places (flagging personal), cache Nominatim, and rerun idempotently."""
+    db = await init_db(str(tmp_path / "loc.db"))
+    try:
+        # Insert a personal known_place (swimming pool)
+        await db.execute(
+            """
+            INSERT INTO known_places (
+                name, place_type, lat, lon, radius_m, address_text, created_at, updated_at
+            ) VALUES (?, 'personal', ?, ?, 200, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+            """,
+            ("Plavaren Zilina", 49.2190, 18.7480, "Plavaren"),
+        )
+
+        # Insert raw GPS points: 20 min at Plavaren + 30 min at an unknown client site
+        gps_rows = [
+            ("iphone", "2026-12-02T08:00:00Z", "2026-12-02", 49.2190, 18.7480, 10.0, "2026-12-02T08:00:00Z"),
+            ("iphone", "2026-12-02T08:20:00Z", "2026-12-02", 49.2191, 18.7481, 10.0, "2026-12-02T08:20:00Z"),
+            ("iphone", "2026-12-02T09:00:00Z", "2026-12-02", 49.2098, 19.2994, 12.0, "2026-12-02T09:00:00Z"),
+            ("iphone", "2026-12-02T09:30:00Z", "2026-12-02", 49.2099, 19.2995, 12.0, "2026-12-02T09:30:00Z"),
+        ]
+        await db.executemany(
+            """
+            INSERT INTO raw_gps_points (
+                device_id, recorded_at, local_date, lat, lon, horizontal_accuracy_m, received_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            gps_rows,
+        )
+        await db.commit()
+
+        nominatim_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal nominatim_calls
+            nominatim_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "display_name": "Priemyselna 12, Dolny Kubin, Slovakia",
+                    "address": {"city": "Dolny Kubin", "road": "Priemyselna"},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            first_run = await process_day_locations(
+                db, "2026-12-02", http_client=client, enable_nominatim=True
+            )
+            # Second run must hit geocoding_cache (0 extra Nominatim HTTP requests)
+            second_run = await process_day_locations(
+                db, "2026-12-02", http_client=client, enable_nominatim=True
+            )
+
+        assert nominatim_calls == 1
+        assert len(first_run) == len(second_run) == 3
+
+        stays = [s for s in second_run if s["segment_type"] == "stay"]
+        assert stays[0]["known_place_name"] == "Plavaren Zilina"
+        assert stays[0]["ignore_for_work"] is True
+        assert stays[1]["known_place_name"] is None
+        assert stays[1]["ignore_for_work"] is False
+        assert stays[1]["resolved_address"] == "Priemyselna 12, Dolny Kubin, Slovakia"
+
+        # DB segments must not duplicate across re-runs
+        async with db.execute("SELECT COUNT(*) FROM location_segments WHERE local_date = '2026-12-02'") as cur:
+            assert (await cur.fetchone())[0] == 3
+
+        async with db.execute("SELECT raw_json FROM geocoding_cache") as cur:
+            cached_row = await cur.fetchone()
+        assert json.loads(cached_row["raw_json"])["address"]["city"] == "Dolny Kubin"
+    finally:
+        await db.close()
