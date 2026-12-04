@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -222,6 +223,7 @@ class LifeTrackerAgent:
 
         conversation = list(contents)
         calls_executed = 0
+        t_start = time.monotonic()
 
         for _ in range(MAX_TOOL_CALLS_PER_TURN + 1):
             use_tools = tools_param if calls_executed < MAX_TOOL_CALLS_PER_TURN else None
@@ -235,6 +237,13 @@ class LifeTrackerAgent:
             function_calls = list(getattr(response, "function_calls", None) or [])
             if not function_calls or calls_executed >= MAX_TOOL_CALLS_PER_TURN:
                 final_text = _extract_response_text(response)
+                logger.info(
+                    "Gemini turn model=%s thinking=%s tool_calls=%d elapsed_ms=%d",
+                    self.settings.gemini_model,
+                    thinking_level,
+                    calls_executed,
+                    round((time.monotonic() - t_start) * 1000),
+                )
                 return final_text or "Hotovo, spracoval som požiadavku."
 
             candidates = getattr(response, "candidates", None) or []

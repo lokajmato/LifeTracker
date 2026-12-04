@@ -10,11 +10,13 @@ RUN groupadd --gid 1000 appuser && useradd --uid 1000 --gid 1000 --home /app --s
     && mkdir -p /data /app/secrets \
     && chown -R appuser:appuser /data /app/secrets
 
+# Cache third-party dependencies separately from application source changes.
 COPY pyproject.toml GEMINI.md ./
+RUN mkdir -p app && touch app/__init__.py && pip install --no-cache-dir .
+
 COPY app ./app
 COPY scripts ./scripts
-
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-deps .
 
 USER appuser
 

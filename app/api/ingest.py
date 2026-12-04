@@ -1,6 +1,7 @@
 """Write-only public ingest endpoints and minimal health check."""
 
 import json
+import logging
 from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -10,6 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.api.auth import require_gps_device, require_pc_device
+
+logger = logging.getLogger(__name__)
 
 MAX_GPS_BODY_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_PC_BODY_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -187,7 +190,9 @@ async def ingest_gps(
             )
         )
 
+    inserted = 0
     if rows:
+        changes_before = db.total_changes
         await db.executemany(
             """
             INSERT OR IGNORE INTO raw_gps_points (
@@ -199,6 +204,15 @@ async def ingest_gps(
             rows,
         )
         await db.commit()
+        inserted = db.total_changes - changes_before
+
+    logger.info(
+        "POST /ingest/gps device=%s received=%d inserted=%d skipped=%d",
+        device_id,
+        len(rows),
+        inserted,
+        len(rows) - inserted,
+    )
 
     # Exact response body required by Overland to clear its offline queue.
     return {"result": "ok"}
@@ -257,4 +271,11 @@ async def ingest_pc(
         inserted = db.total_changes - changes_before
 
     skipped_duplicates = len(rows) - inserted
+    logger.info(
+        "POST /ingest/pc device=%s received=%d inserted=%d skipped=%d",
+        device_id,
+        len(rows),
+        inserted,
+        skipped_duplicates,
+    )
     return {"inserted": inserted, "skipped_duplicates": skipped_duplicates}

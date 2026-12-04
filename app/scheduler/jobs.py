@@ -130,7 +130,13 @@ async def run_garmin_sync_job(
 
     for target in (yesterday_date.isoformat(), today_date.isoformat()):
         try:
-            await garmin_client.sync_date(conn, target)
+            res = await garmin_client.sync_date(conn, target)
+            logger.info(
+                "Scheduled Garmin sync date=%s synced=%d failed=%d",
+                target,
+                len(res.get("synced_endpoints", [])),
+                len(res.get("failed_endpoints", [])),
+            )
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Scheduled Garmin sync failed for %s: %s", target, exc)
 
@@ -142,6 +148,7 @@ async def run_evening_pre_review_job(
     now_utc: datetime | None = None,
 ) -> None:
     """Run 20:15 Garmin sync and GPS stay-point clustering before the 20:30 review."""
+    logger.info("Running scheduled job evening_pre_review")
     await run_garmin_sync_job(conn, settings, garmin_client, now_utc=now_utc)
     current_utc = now_utc or datetime.now(UTC)
     today_local = current_utc.astimezone(ZoneInfo(settings.app_timezone)).date().isoformat()
@@ -159,6 +166,7 @@ async def run_evening_review_job(
     """Run 20:30 daily evening review and push summary to Telegram."""
     current_utc = now_utc or datetime.now(UTC)
     today_local = current_utc.astimezone(ZoneInfo(settings.app_timezone)).date().isoformat()
+    logger.info("Running scheduled job evening_daily_review date=%s", today_local)
     reply = await agent.generate_daily_review(today_local, is_morning_catchup=False)
     await send_message(reply)
 
@@ -173,6 +181,7 @@ async def run_weekly_digest_job(
     """Run Sunday 19:00 weekly reflection & adaptive categorization proposal."""
     current_utc = now_utc or datetime.now(UTC)
     today_local = current_utc.astimezone(ZoneInfo(settings.app_timezone)).date().isoformat()
+    logger.info("Running scheduled job sunday_weekly_digest date=%s", today_local)
     reply = await agent.generate_weekly_digest(today_local)
     await send_message(reply)
 

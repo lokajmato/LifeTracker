@@ -18,6 +18,7 @@ from app.api.ingest import router as ingest_router
 from app.bot.telegram_bot import BOT_COMMANDS, build_telegram_application, send_owner_message
 from app.config import Settings, get_settings
 from app.db.connection import init_db
+from app.logging_setup import configure_logging
 from app.scheduler.jobs import create_scheduler
 from app.services.garmin_sync import GarminSyncClient
 
@@ -38,14 +39,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        logging.basicConfig(
-            level=getattr(logging, resolved_settings.log_level.upper(), logging.INFO),
-            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-        )
-        # Prevent httpx INFO logs from printing full Telegram Bot API URLs (which contain the token).
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpx2").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        log_path = configure_logging(resolved_settings.log_level, resolved_settings.database_path)
+        logger.info("Starting LifeTracker (log_file=%s)", log_path or "stdout-only")
 
         conn = await init_db(resolved_settings.database_path)
         toolkit = LifeTrackerToolkit(conn, tz_name=resolved_settings.app_timezone)
@@ -84,7 +79,12 @@ def create_app(
         scheduler: Any = None
 
         if should_start_bot:
-            tg_app = build_telegram_application(resolved_settings, conn, agent)
+            tg_app = build_telegram_application(
+                resolved_settings,
+                conn,
+                agent,
+                garmin_client=garmin_client,
+            )
             tg_updater = Updater(bot=tg_app.bot, update_queue=tg_app.update_queue)
             await tg_updater.initialize()
             await tg_app.initialize()

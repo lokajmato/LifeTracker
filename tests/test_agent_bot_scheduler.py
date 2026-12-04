@@ -305,3 +305,87 @@ async def test_plain_text_status_command_dispatches_locally_without_gemini(tmp_p
         assert fake_client.models.calls == []
     finally:
         await db.close()
+
+
+async def test_developer_log_redaction_and_today_ux_improvements(tmp_path: Path) -> None:
+    import json
+
+    from app.bot.telegram_bot import format_today_snapshot
+    from app.logging_setup import read_recent_logs, redact_secrets
+
+    secret_line = (
+        "POST https://api.telegram.org/bot123456:ABCDEF_secret_token_12345/getUpdates "
+        "Authorization: Bearer abcdef123456 ApiKey GCDC_xyz AIzaSyAbcdefghijklmnop12345"
+    )
+    redacted = redact_secrets(secret_line)
+    assert "ABCDEF_secret_token_12345" not in redacted
+    assert "abcdef123456" not in redacted
+    assert "GCDC_xyz" not in redacted
+    assert "AIzaSyAbcdefghijklmnop12345" not in redacted
+    assert "bot[REDACTED]" in redacted
+
+    log_file = tmp_path / "lifetracker.log"
+    log_file.write_text(f"2026-12-04 INFO line1\n{secret_line}\n", encoding="utf-8")
+    tail = read_recent_logs(log_file, lines=10)
+    assert "ABCDEF_secret_token_12345" not in tail
+    assert "Posledných 2 riadkov logu" in tail
+
+    db_path = tmp_path / "today_ux.db"
+    db = await init_db(str(db_path))
+    try:
+        # 5 GPS points spanning 8 minutes (< 15 min stay threshold) + PC + Laptop + Garmin BB
+        await db.execute(
+            """
+            INSERT INTO raw_gps_points (
+                device_id, recorded_at, local_date, lat, lon, horizontal_accuracy_m, received_at
+            ) VALUES
+            ('iphone', '2026-12-04T13:00:00Z', '2026-12-04', 49.2, 19.3, 10.0, '2026-12-04T13:01:00Z'),
+            ('iphone', '2026-12-04T13:08:00Z', '2026-12-04', 49.2, 19.3, 10.0, '2026-12-04T13:09:00Z')
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO raw_pc_events (
+                device_id, bucket_type, started_at, duration_seconds, local_date,
+                app_name, window_title, is_afk, received_at
+            ) VALUES ('laptop-field', 'window', '2026-12-04T13:00:00Z', 4500, '2026-12-04',
+                      'Code.exe', 'LifeTracker', 0, '2026-12-04T13:15:00Z')
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO garmin_raw_daily (calendar_date, endpoint_type, payload_json, fetched_at)
+            VALUES ('2026-12-04', 'body_battery', ?, '2026-12-04T13:15:00Z')
+            """,
+            (
+                json.dumps(
+                    [
+                        {
+                            "bodyBatteryValuesArray": [
+                                [1796385600000, 58],
+                                [1796390400000, 27],
+                            ]
+                        }
+                    ]
+                ),
+            ),
+        )
+        await db.execute(
+            """
+            INSERT INTO garmin_metrics_daily (
+                calendar_date, body_battery_morning_max, body_battery_min, stress_avg, updated_at
+            ) VALUES ('2026-12-04', 58, 17, 25, '2026-12-04T13:15:00Z')
+            """
+        )
+        await db.commit()
+
+        settings = Settings(database_path=str(db_path))
+        today_text = await format_today_snapshot(
+            db, settings, target_date="2026-12-04", enable_nominatim=False
+        )
+        assert "Zatiaľ 2 GPS bodov" in today_text
+        assert "od 15 min" in today_text
+        assert "• Laptop: 1 h 15 min aktívne" in today_text
+        assert "teraz 27" in today_text
+    finally:
+        await db.close()

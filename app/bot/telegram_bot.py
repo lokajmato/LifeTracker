@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from datetime import UTC, date, datetime, timedelta
@@ -13,11 +14,14 @@ import aiosqlite
 import httpx
 from telegram import Bot, BotCommand, Update
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.ai.agent import LifeTrackerAgent
 from app.ai.sanitizer import sanitize_text
 from app.config import Settings
+from app.logging_setup import read_recent_logs, resolve_log_path
+from app.services.garmin_sync import GarminSyncClient
 from app.services.location_processor import (
     match_known_place,
     process_day_locations,
@@ -33,7 +37,13 @@ BOT_COMMANDS = [
     BotCommand("review", "Spustiť denné zhrnutie"),
     BotCommand("week", "7-dňový prehľad hodín a energie"),
     BotCommand("status", "Stav synchronizácií a RAM"),
+    BotCommand("logs", "Posledné vývojárske logy"),
 ]
+
+_DEVICE_LABELS = {
+    "pc-home": "PC",
+    "laptop-field": "Laptop",
+}
 
 
 def is_authorized_update(update: Update | None, allowed_user_id: int) -> bool:
@@ -129,29 +139,126 @@ def _format_ts_local(utc_iso: str | None, tz_name: str) -> str:
     try:
         dt = datetime.fromisoformat(utc_iso)
         if dt.tzinfo is None:
-            from datetime import UTC
-
             dt = dt.replace(tzinfo=UTC)
         return dt.astimezone(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M")
     except ValueError:
         return utc_iso
 
 
+def _format_hhmm_local(utc_iso: str | None, tz_name: str) -> str:
+    if not utc_iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(utc_iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(ZoneInfo(tz_name)).strftime("%H:%M")
+    except ValueError:
+        return utc_iso
+
+
+def _format_duration_hm(minutes: float) -> str:
+    total_min = max(0, round(minutes))
+    hours, mins = divmod(total_min, 60)
+    if hours <= 0:
+        return f"{mins} min"
+    if mins == 0:
+        return f"{hours} h"
+    return f"{hours} h {mins} min"
+
+
+async def _extract_latest_body_battery(
+    conn: aiosqlite.Connection,
+    calendar_date: str,
+    tz_name: str,
+) -> tuple[int, str] | None:
+    """Return latest (level, HH:MM) from raw Garmin body_battery values array."""
+    async with conn.execute(
+        """
+        SELECT payload_json
+        FROM garmin_raw_daily
+        WHERE calendar_date = ? AND endpoint_type = 'body_battery'
+        """,
+        (calendar_date,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return None
+
+    try:
+        payload = json.loads(row["payload_json"])
+    except ValueError:
+        return None
+
+    item = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(item, dict):
+        return None
+    values = item.get("bodyBatteryValuesArray")
+    if not isinstance(values, list):
+        return None
+
+    tz = ZoneInfo(tz_name)
+    for entry in reversed(values):
+        ts_val: Any = None
+        lvl_val: Any = None
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            ts_val, lvl_val = entry[0], entry[1]
+        elif isinstance(entry, dict):
+            ts_val = entry.get("timestamp")
+            lvl_val = entry.get("value")
+        if lvl_val is None:
+            continue
+        try:
+            level = round(float(lvl_val))
+        except (TypeError, ValueError):
+            continue
+        hh_mm = "—"
+        if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+            seconds = ts_val / 1000.0 if ts_val > 1e11 else float(ts_val)
+            hh_mm = datetime.fromtimestamp(seconds, tz=UTC).astimezone(tz).strftime("%H:%M")
+        return level, hh_mm
+    return None
+
+
 async def format_today_snapshot(
     conn: aiosqlite.Connection,
     settings: Settings,
     target_date: str | None = None,
+    garmin_client: GarminSyncClient | None = None,
+    enable_nominatim: bool = True,
 ) -> str:
     """Build a concise Slovak snapshot of today's GPS, PC, Garmin, and work entries."""
     tz_name = settings.app_timezone
-    local_date = target_date or datetime.now(ZoneInfo(tz_name)).date().isoformat()
+    today_local = datetime.now(ZoneInfo(tz_name)).date().isoformat()
+    local_date = target_date or today_local
+
+    if garmin_client is not None and local_date == today_local:
+        async with conn.execute(
+            "SELECT MAX(fetched_at) AS ts FROM garmin_raw_daily WHERE calendar_date = ?",
+            (local_date,),
+        ) as cur:
+            last_fetch_raw = (await cur.fetchone())["ts"]
+        should_refresh = True
+        if last_fetch_raw:
+            try:
+                last_dt = datetime.fromisoformat(last_fetch_raw)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=UTC)
+                should_refresh = (datetime.now(UTC) - last_dt) >= timedelta(minutes=10)
+            except ValueError:
+                should_refresh = True
+        if should_refresh:
+            try:
+                await garmin_client.sync_date(conn, local_date)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("On-demand /today Garmin sync failed: %s", exc)
 
     async with httpx.AsyncClient() as client:
         segments = await process_day_locations(
             conn,
             local_date,
             http_client=client,
-            enable_nominatim=True,
+            enable_nominatim=enable_nominatim,
         )
     pc = await summarize_day_pc(conn, local_date, tz_name=tz_name)
 
@@ -160,6 +267,7 @@ async def format_today_snapshot(
         (local_date,),
     ) as cur:
         garmin = await cur.fetchone()
+    latest_bb = await _extract_latest_body_battery(conn, local_date, tz_name)
 
     async with conn.execute(
         """
@@ -179,29 +287,61 @@ async def format_today_snapshot(
     visible_segments = [s for s in segments if not s.get("ignore_for_work")]
     lines.append("\n📍 Poloha a cesty:")
     if not visible_segments:
-        lines.append("• Zatiaľ žiadne pracovné GPS segmenty.")
+        async with conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, MIN(recorded_at) AS min_ts, MAX(recorded_at) AS max_ts
+            FROM raw_gps_points
+            WHERE local_date = ?
+            """,
+            (local_date,),
+        ) as cur:
+            raw_gps = await cur.fetchone()
+        gps_cnt = int(raw_gps["cnt"]) if raw_gps is not None else 0
+        if gps_cnt > 0:
+            start_hh = _format_hhmm_local(raw_gps["min_ts"], tz_name)
+            end_hh = _format_hhmm_local(raw_gps["max_ts"], tz_name)
+            span_min = 0
+            try:
+                dt_start = datetime.fromisoformat(raw_gps["min_ts"])
+                dt_end = datetime.fromisoformat(raw_gps["max_ts"])
+                span_min = max(0, round((dt_end - dt_start).total_seconds() / 60.0))
+            except (TypeError, ValueError):
+                span_min = 0
+            lines.append(
+                f"• Zatiaľ {gps_cnt} GPS bodov ({start_hh}–{end_hh}, {span_min} min) — "
+                "pobyt sa zapíše od 15 min."
+            )
+        else:
+            lines.append("• Zatiaľ žiadne pracovné GPS segmenty.")
     else:
         for seg in visible_segments:
+            t_range = (
+                f"{_format_hhmm_local(seg.get('started_at'), tz_name)}–"
+                f"{_format_hhmm_local(seg.get('ended_at'), tz_name)}"
+            )
+            dur_str = _format_duration_hm(float(seg["duration_minutes"]))
             if seg["segment_type"] == "stay":
                 label = seg.get("known_place_name") or seg.get("resolved_address") or "Neznáme miesto"
-                lines.append(f"• Pobyt: {label} ({seg['duration_minutes']} min)")
+                lines.append(f"• {t_range} Pobyt: {label} ({dur_str})")
             else:
                 km = seg.get("distance_km")
                 km_str = f", {km} km" if km is not None else ""
-                lines.append(f"• Cesta: {seg['duration_minutes']} min{km_str}")
+                lines.append(f"• {t_range} Cesta: {dur_str}{km_str}")
 
-    lines.append("\n💻 PC aktivita:")
+    lines.append("\n💻 Aktivita na zariadeniach:")
     if not pc["devices"]:
-        lines.append("• Zatiaľ žiadne dáta z PC.")
+        lines.append("• Zatiaľ žiadne dáta z PC/Laptopu.")
     else:
         for dev_id, info in pc["devices"].items():
+            dev_label = _DEVICE_LABELS.get(dev_id, dev_id)
+            active_str = _format_duration_hm(float(info["active_minutes"]))
+            late_str = _format_duration_hm(float(info["late_night_minutes"]))
             top_apps = ", ".join(
-                f"{a['app_name']} ({a['minutes']}m)" for a in info["top_apps"][:3]
+                f"{a['app_name']} ({round(a['minutes'])}m)" for a in info["top_apps"][:3]
             )
             apps_suffix = f" | {top_apps}" if top_apps else ""
             lines.append(
-                f"• {dev_id}: {info['active_minutes']} min aktívne "
-                f"(po 21:00: {info['late_night_minutes']} min){apps_suffix}"
+                f"• {dev_label}: {active_str} aktívne (po 21:00: {late_str}){apps_suffix}"
             )
 
     lines.append("\n⌚ Garmin:")
@@ -214,11 +354,15 @@ async def format_today_snapshot(
         sleep_min = garmin["sleep_duration_min"]
         hrv = garmin["hrv_last_night_avg"]
         steps = garmin["steps"]
-        sleep_h = f"{round(sleep_min / 60.0, 1)} h" if sleep_min is not None else "—"
+        sleep_h = _format_duration_hm(float(sleep_min)) if sleep_min is not None else "—"
+        if latest_bb is not None:
+            bb_now_str = f"teraz {latest_bb[0]} ({latest_bb[1]})"
+            bb_part = f"Body Battery: ráno {bb_max or '—'} | {bb_now_str} | min {bb_min or '—'}"
+        else:
+            bb_part = f"Body Battery: {bb_max or '—'} → {bb_min or '—'}"
         lines.append(
-            f"• Body Battery: {bb_max or '—'} → {bb_min or '—'} | "
-            f"Stres avg: {stress or '—'} | Spánok: {sleep_h} | "
-            f"HRV: {hrv or '—'} | Kroky: {steps or '—'}"
+            f"• {bb_part} | Stres avg: {stress or '—'} | "
+            f"Spánok: {sleep_h} | HRV: {hrv or '—'} | Kroky: {steps or '—'}"
         )
 
     lines.append("\n📝 Zaznamenaná práca:")
@@ -415,6 +559,7 @@ def build_telegram_application(
     settings: Settings,
     conn: aiosqlite.Connection,
     agent: LifeTrackerAgent,
+    garmin_client: GarminSyncClient | None = None,
 ) -> Application[Any, Any, Any, Any, Any, Any]:
     """Build PTB v21+ Application without internal updater (managed by FastAPI lifespan)."""
     app = Application.builder().token(settings.telegram_bot_token.strip()).updater(None).build()
@@ -431,13 +576,18 @@ def build_telegram_application(
             "/today — dnešné GPS, PC a Garmin dáta\n"
             "/review — spustiť denné zhrnutie (voliteľne /review YYYY-MM-DD)\n"
             "/week — 7-dňový prehľad hodín a energie\n"
-            "/status — stav synchronizácií a RAM",
+            "/status — stav synchronizácií a RAM\n"
+            "/logs — posledné vývojárske logy",
         )
 
     async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_authorized_update(update, allowed_id):
             return
-        text = await format_today_snapshot(conn, settings)
+        if update.effective_chat is not None:
+            await context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action=ChatAction.TYPING
+            )
+        text = await format_today_snapshot(conn, settings, garmin_client=garmin_client)
         await _reply_text_chunks(update, text)
 
     async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -474,6 +624,19 @@ def build_telegram_application(
         text = await format_system_status(conn, settings)
         await _reply_text_chunks(update, text)
 
+    async def cmd_logs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not is_authorized_update(update, allowed_id):
+            return
+        line_count = 30
+        if context.args:
+            try:
+                line_count = int(context.args[0])
+            except ValueError:
+                await _reply_text_chunks(update, "Zadaj počet riadkov, napr. `/logs 40`.")
+                return
+        text = read_recent_logs(resolve_log_path(settings.database_path), lines=line_count)
+        await _reply_text_chunks(update, text)
+
     async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_authorized_update(update, allowed_id):
             return
@@ -494,6 +657,10 @@ def build_telegram_application(
                 return
             if cmd == "status":
                 await cmd_status(update, context)
+                return
+            if cmd == "logs":
+                context.args = parts[1:]
+                await cmd_logs(update, context)
                 return
             if cmd == "review":
                 context.args = parts[1:]
@@ -525,11 +692,24 @@ def build_telegram_application(
         )
         await _reply_text_chunks(update, reply)
 
+    async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        logger.exception("Unhandled Telegram bot error", exc_info=context.error)
+        if isinstance(update, Update) and is_authorized_update(update, allowed_id):
+            try:
+                await _reply_text_chunks(
+                    update,
+                    "⚠️ Nastala neočakávaná chyba. Podrobnosti sú v vývojárskom logu (/logs).",
+                )
+            except TelegramError:
+                logger.warning("Failed to send error notice to Telegram owner")
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("today", cmd_today))
     app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("week", cmd_week))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_error_handler(handle_error)
     return app
