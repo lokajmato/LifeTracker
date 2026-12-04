@@ -21,6 +21,7 @@ from app.db.connection import init_db
 from app.logging_setup import configure_logging
 from app.scheduler.jobs import create_scheduler
 from app.services.garmin_sync import GarminSyncClient
+from app.services.gdrive_exporter import GoogleDriveExporter
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ def create_app(
             if _is_real_secret(resolved_settings.garmin_personal_api_key)
             else None
         )
+        gdrive_exporter = GoogleDriveExporter(resolved_settings)
 
         app.state.settings = resolved_settings
         app.state.db = conn
@@ -59,6 +61,7 @@ def create_app(
         app.state.toolkit = toolkit
         app.state.agent = agent
         app.state.garmin_client = garmin_client
+        app.state.gdrive_exporter = gdrive_exporter
         app.state.tg_app = None
         app.state.tg_updater = None
         app.state.scheduler = None
@@ -84,6 +87,7 @@ def create_app(
                 conn,
                 agent,
                 garmin_client=garmin_client,
+                gdrive_exporter=gdrive_exporter,
             )
             tg_updater = Updater(bot=tg_app.bot, update_queue=tg_app.update_queue)
             await tg_updater.initialize()
@@ -103,6 +107,7 @@ def create_app(
                 agent=agent,
                 send_message=_send_owner,
                 garmin_client=garmin_client,
+                gdrive_exporter=gdrive_exporter,
             )
             scheduler.start()
             app.state.tg_app = tg_app

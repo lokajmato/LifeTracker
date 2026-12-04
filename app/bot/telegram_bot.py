@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 import httpx
+from google.auth.exceptions import GoogleAuthError
+from googleapiclient.errors import HttpError
 from telegram import Bot, BotCommand, Update
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
@@ -22,6 +24,7 @@ from app.ai.sanitizer import sanitize_text
 from app.config import Settings
 from app.logging_setup import read_recent_logs, resolve_log_path
 from app.services.garmin_sync import GarminSyncClient
+from app.services.gdrive_exporter import GoogleDriveExporter
 from app.services.location_processor import (
     match_known_place,
     process_day_locations,
@@ -37,6 +40,7 @@ BOT_COMMANDS = [
     BotCommand("review", "Spustiť denné zhrnutie"),
     BotCommand("week", "7-dňový prehľad hodín a energie"),
     BotCommand("status", "Stav synchronizácií a RAM"),
+    BotCommand("backup", "Spustiť export a zálohu na Google Drive"),
     BotCommand("logs", "Posledné vývojárske logy"),
 ]
 
@@ -562,6 +566,7 @@ def build_telegram_application(
     conn: aiosqlite.Connection,
     agent: LifeTrackerAgent,
     garmin_client: GarminSyncClient | None = None,
+    gdrive_exporter: GoogleDriveExporter | None = None,
 ) -> Application[Any, Any, Any, Any, Any, Any]:
     """Build PTB v21+ Application without internal updater (managed by FastAPI lifespan)."""
     app = Application.builder().token(settings.telegram_bot_token.strip()).updater(None).build()
@@ -579,6 +584,7 @@ def build_telegram_application(
             "/review — spustiť denné zhrnutie (voliteľne /review YYYY-MM-DD)\n"
             "/week — 7-dňový prehľad hodín a energie\n"
             "/status — stav synchronizácií a RAM\n"
+            "/backup — export a záloha na Google Drive\n"
             "/logs — posledné vývojárske logy",
         )
 
@@ -613,6 +619,52 @@ def build_telegram_application(
 
         reply = await agent.generate_daily_review(target_date)
         await _reply_text_chunks(update, reply)
+
+    async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not is_authorized_update(update, allowed_id):
+            return
+        if update.effective_chat is not None:
+            await context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action=ChatAction.TYPING
+            )
+        target_date: str | None = None
+        if context.args:
+            candidate = context.args[0].strip()
+            try:
+                date.fromisoformat(candidate)
+                target_date = candidate
+            except ValueError:
+                await _reply_text_chunks(
+                    update, "Neplatný formát dátumu. Použi napríklad `/backup 2026-12-04`."
+                )
+                return
+
+        exporter = gdrive_exporter or GoogleDriveExporter(settings)
+        try:
+            result = await exporter.run_nightly_export(conn, target_date=target_date)
+        except (OSError, ValueError, RuntimeError, GoogleAuthError, HttpError) as exc:
+            logger.exception("Manual /backup failed")
+            await _reply_text_chunks(update, f"⚠️ Záloha na Google Drive zlyhala: {exc}")
+            return
+
+        if result.get("status") == "skipped":
+            await _reply_text_chunks(
+                update,
+                "ℹ️ Google Drive export zatiaľ nie je nakonfigurovaný "
+                f"(chýba OAuth token na `{settings.gdrive_token_path}`).",
+            )
+            return
+
+        dates_str = ", ".join(result.get("exported_dates", [])) or "žiadne"
+        backup_str = result.get("backup_filename") or "žiadna (in-memory DB)"
+        await _reply_text_chunks(
+            update,
+            "☁️ Google Drive export a záloha dokončené:\n"
+            f"• Riadky do Google Sheets: {result.get('exported_rows', 0)}\n"
+            f"• Denné snapshoty (MD/JSON): {dates_str}\n"
+            f"• SQLite záloha: {backup_str}\n"
+            f"• Premazané staré zálohy (>30 dní): {result.get('pruned_backups', 0)}",
+        )
 
     async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_authorized_update(update, allowed_id):
@@ -664,6 +716,10 @@ def build_telegram_application(
                 context.args = parts[1:]
                 await cmd_logs(update, context)
                 return
+            if cmd == "backup":
+                context.args = parts[1:]
+                await cmd_backup(update, context)
+                return
             if cmd == "review":
                 context.args = parts[1:]
                 await cmd_review(update, context)
@@ -710,6 +766,7 @@ def build_telegram_application(
     app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("week", cmd_week))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))

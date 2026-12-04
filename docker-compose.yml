@@ -9,7 +9,7 @@ services:
       GDRIVE_TOKEN_PATH: /app/secrets/gdrive_token.json
     volumes:
       - ./data:/data
-      - ./secrets:/app/secrets:ro
+      - ./secrets:/app/secrets
     expose:
       - "8000"
     mem_limit: 512m

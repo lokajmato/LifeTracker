@@ -258,6 +258,7 @@ async def test_morning_wakeup_catchup_and_scheduler(tmp_path: Path) -> None:
             "evening_pre_review",
             "evening_daily_review",
             "sunday_weekly_digest",
+            "nightly_gdrive_export",
         }
     finally:
         await db.close()

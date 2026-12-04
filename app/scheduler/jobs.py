@@ -11,10 +11,13 @@ import aiosqlite
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from google.auth.exceptions import GoogleAuthError
+from googleapiclient.errors import HttpError
 
 from app.ai.agent import LifeTrackerAgent
 from app.config import Settings
 from app.services.garmin_sync import GarminSyncClient
+from app.services.gdrive_exporter import GoogleDriveExporter
 from app.services.location_processor import process_day_locations
 
 logger = logging.getLogger(__name__)
@@ -192,12 +195,31 @@ async def run_weekly_digest_job(
     await send_message(reply)
 
 
+async def run_nightly_gdrive_export_job(
+    conn: aiosqlite.Connection,
+    settings: Settings,
+    gdrive_exporter: GoogleDriveExporter | None = None,
+    send_message: SendMessageFn | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, object]:
+    """Run 02:30 nightly Google Sheets export, daily snapshot, and atomic SQLite backup."""
+    exporter = gdrive_exporter or GoogleDriveExporter(settings)
+    try:
+        return await exporter.run_nightly_export(conn, now_utc=now_utc)
+    except (OSError, ValueError, RuntimeError, GoogleAuthError, HttpError) as exc:
+        logger.exception("Nightly Google Drive export failed")
+        if send_message is not None:
+            await send_message(f"⚠️ Nočná záloha na Google Drive zlyhala: {exc}")
+        return {"status": "error", "error": str(exc)}
+
+
 def create_scheduler(
     conn: aiosqlite.Connection,
     settings: Settings,
     agent: LifeTrackerAgent,
     send_message: SendMessageFn,
     garmin_client: GarminSyncClient | None = None,
+    gdrive_exporter: GoogleDriveExporter | None = None,
 ) -> AsyncIOScheduler:
     """Configure APScheduler AsyncIOScheduler in Europe/Bratislava timezone."""
     tz = ZoneInfo(settings.app_timezone)
@@ -289,6 +311,18 @@ def create_scheduler(
             "send_message": send_message,
         },
         id="sunday_weekly_digest",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        run_nightly_gdrive_export_job,
+        trigger=CronTrigger(hour=2, minute=30, timezone=tz),
+        kwargs={
+            "conn": conn,
+            "settings": settings,
+            "gdrive_exporter": gdrive_exporter,
+            "send_message": send_message,
+        },
+        id="nightly_gdrive_export",
         replace_existing=True,
     )
     return scheduler
