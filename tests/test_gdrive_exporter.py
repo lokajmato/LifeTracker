@@ -371,10 +371,11 @@ async def test_gdrive_exporter_idempotent_export_and_30day_pruning(tmp_path: Pat
         assert sheet_rows[1][2] == "Dolny Kubin - PEC"
         assert sheet_rows[1][6] == 7.5
 
-        # Verify uploaded MD + JSON + compressed DB backup
+        # Verify uploaded MD + JSON + HTML + compressed DB backup
         uploaded_names = {item["name"]: item["id"] for item in fake_drive._files.files.values()}
         assert "2026-12-03.md" in uploaded_names
         assert "2026-12-03.json" in uploaded_names
+        assert "2026-12-03.html" in uploaded_names
         assert "lifetracker_2026-12-04.db.gz" in uploaded_names
 
         gz_bytes = fake_drive._files.contents[uploaded_names["lifetracker_2026-12-04.db.gz"]]

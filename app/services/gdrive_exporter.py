@@ -24,6 +24,7 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
 
 from app.config import Settings
+from app.services.inspect_report import build_inspect_html_report
 from app.services.pc_summarizer import summarize_day_pc
 
 logger = logging.getLogger(__name__)
@@ -523,7 +524,7 @@ class GoogleDriveExporter:
     def _export_batch_sync(
         self,
         sheet_rows: list[list[Any]],
-        snapshots: list[tuple[str, str, str]],
+        snapshots: list[tuple[str, str, str, str]],
         backup_date_str: str,
         db_path: str,
     ) -> dict[str, Any]:
@@ -544,7 +545,7 @@ class GoogleDriveExporter:
         exported_rows = self._append_sheet_rows_sync(sheets, spreadsheet_id, sheet_rows)
 
         month_folders: dict[str, str] = {}
-        for snap_date, md_content, json_content in snapshots:
+        for snap_date, md_content, json_content, html_content in snapshots:
             month_key = snap_date[:7]
             if month_key not in month_folders:
                 month_folders[month_key] = self._get_or_create_folder_sync(
@@ -564,6 +565,13 @@ class GoogleDriveExporter:
                 parent_id=month_folder_id,
                 content=json_content,
                 mime_type="application/json",
+            )
+            self._upsert_text_file_sync(
+                drive,
+                name=f"{snap_date}.html",
+                parent_id=month_folder_id,
+                content=html_content,
+                mime_type="text/html",
             )
 
         backup_uploaded = False
@@ -677,13 +685,27 @@ class GoogleDriveExporter:
             date_set.add(yesterday_local)
             snapshot_dates = sorted(date_set)
 
-        snapshots: list[tuple[str, str, str]] = []
+        snapshots: list[tuple[str, str, str, str]] = []
         for snap_date in snapshot_dates:
             md_text, payload_dict = await build_daily_snapshot_markdown_and_json(
                 conn, snap_date, tz_name=self.settings.app_timezone
             )
+            snap_day = date.fromisoformat(snap_date)
+            html_text, _ = await build_inspect_html_report(
+                conn,
+                snap_day,
+                snap_day,
+                snap_date,
+                tz_name=self.settings.app_timezone,
+                enable_nominatim=False,
+            )
             snapshots.append(
-                (snap_date, md_text, json.dumps(payload_dict, ensure_ascii=False, indent=2))
+                (
+                    snap_date,
+                    md_text,
+                    json.dumps(payload_dict, ensure_ascii=False, indent=2),
+                    html_text,
+                )
             )
 
         backup_date_str = target_date or today_local.isoformat()

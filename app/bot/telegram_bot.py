@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import sys
@@ -25,6 +26,7 @@ from app.config import Settings
 from app.logging_setup import read_recent_logs, resolve_log_path
 from app.services.garmin_sync import GarminSyncClient
 from app.services.gdrive_exporter import GoogleDriveExporter
+from app.services.inspect_report import build_inspect_html_report, resolve_inspect_range
 from app.services.location_processor import (
     match_known_place,
     process_day_locations,
@@ -40,6 +42,7 @@ BOT_COMMANDS = [
     BotCommand("review", "Spustiť denné zhrnutie"),
     BotCommand("week", "7-dňový prehľad hodín a energie"),
     BotCommand("status", "Stav synchronizácií a RAM"),
+    BotCommand("inspect", "HTML výpis dát (today/yesterday/7d/1m)"),
     BotCommand("backup", "Spustiť export a zálohu na Google Drive"),
     BotCommand("logs", "Posledné vývojárske logy"),
 ]
@@ -592,6 +595,7 @@ def build_telegram_application(
             "/review — spustiť denné zhrnutie (voliteľne /review YYYY-MM-DD)\n"
             "/week — 7-dňový prehľad hodín a energie\n"
             "/status — stav synchronizácií a RAM\n"
+            "/inspect — HTML výpis uložených dát (today, yesterday, 7d, 1m)\n"
             "/backup — export a záloha na Google Drive\n"
             "/logs — posledné vývojárske logy",
         )
@@ -699,6 +703,55 @@ def build_telegram_application(
         text = read_recent_logs(resolve_log_path(settings.database_path), lines=line_count)
         await _reply_text_chunks(update, text)
 
+    async def cmd_inspect(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not is_authorized_update(update, allowed_id):
+            return
+        if update.effective_message is None:
+            return
+        if update.effective_chat is not None:
+            await context.bot.send_chat_action(
+                chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_DOCUMENT
+            )
+        period_arg = context.args[0] if context.args else None
+        try:
+            start_date, end_date, label, filename = resolve_inspect_range(
+                period_arg, tz_name=settings.app_timezone
+            )
+        except ValueError:
+            await _reply_text_chunks(
+                update,
+                "Neplatné obdobie. Použi `/inspect` (`today`), `/inspect yesterday`, "
+                "`/inspect 7d`, `/inspect 1m` alebo `/inspect YYYY-MM-DD`.",
+            )
+            return
+
+        html_text, stats = await build_inspect_html_report(
+            conn,
+            start_date,
+            end_date,
+            label,
+            tz_name=settings.app_timezone,
+        )
+        range_lbl = (
+            stats["start_date"]
+            if stats["start_date"] == stats["end_date"]
+            else f"{stats['start_date']} → {stats['end_date']}"
+        )
+        caption = (
+            f"🔎 LifeTracker Inspect ({label}: {range_lbl})\n"
+            f"• Záznamy práce: {stats['work_entries_count']} | "
+            f"GPS segmenty: {stats['segments_count']} ({stats['gps_points_count']} bodov)\n"
+            f"• PC aktívne: {_format_duration_hm(stats['pc_active_minutes'])} | "
+            f"Garmin dní: {stats['garmin_days']}"
+        )
+        doc = io.BytesIO(html_text.encode("utf-8"))
+        doc.name = filename
+        await update.effective_message.reply_document(
+            document=doc,
+            filename=filename,
+            caption=caption,
+        )
+
     async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_authorized_update(update, allowed_id):
             return
@@ -723,6 +776,10 @@ def build_telegram_application(
             if cmd == "logs":
                 context.args = parts[1:]
                 await cmd_logs(update, context)
+                return
+            if cmd == "inspect":
+                context.args = parts[1:]
+                await cmd_inspect(update, context)
                 return
             if cmd == "backup":
                 context.args = parts[1:]
@@ -774,6 +831,7 @@ def build_telegram_application(
     app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("week", cmd_week))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("inspect", cmd_inspect))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("logs", cmd_logs))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
