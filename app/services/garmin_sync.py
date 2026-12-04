@@ -1,5 +1,7 @@
 """Garmin Connect Personal API sync, raw JSON archiving, and metric extraction."""
 
+import asyncio
+import base64
 import json
 import logging
 import time
@@ -15,10 +17,10 @@ GARMIN_BASE_URL = "https://personal.connectapi.garmin.com"
 TOKEN_EXCHANGE_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 
 GARMIN_ENDPOINTS: dict[str, str] = {
-    "daily_summary": "/usersummary-service/v2/dailysummaries?calendarDate={date}",
+    "daily_summary": "/usersummary-service/v2/dailysummaries?startDate={date}&endDate={date}",
     "body_battery": "/wellness-service/wellness/bodyBattery/reports/daily?startDate={date}&endDate={date}",
     "stress": "/usersummary-service/stats/stress/daily/{date}/{date}",
-    "sleep": "/sleep-service/sleep/dailySleep?calendarDate={date}",
+    "sleep": "/sleep-service/sleep/dailySleep?date={date}",
     "hrv": "/hrv-service/hrv/{date}",
     "heart_rate": "/wellness-service/wellness/dailyHeartRate?date={date}",
     "steps": "/usersummary-service/stats/steps/daily/{date}/{date}",
@@ -28,8 +30,11 @@ GARMIN_ENDPOINTS: dict[str, str] = {
 
 
 def _unwrap_dict(payload: Any) -> dict[str, Any]:
-    """Return dict payload or first dict element if payload is a non-empty list."""
+    """Return dict payload, unwrapping {'data': [{...}]} or [{...}] shapes."""
     if isinstance(payload, dict):
+        data_list = payload.get("data")
+        if isinstance(data_list, list) and data_list and isinstance(data_list[0], dict):
+            return data_list[0]
         return payload
     if isinstance(payload, list) and payload and isinstance(payload[0], dict):
         return payload[0]
@@ -166,19 +171,20 @@ def extract_daily_metrics(calendar_date: str, payloads: dict[str, Any]) -> dict[
     sleep_metrics = _extract_sleep_metrics(payloads.get("sleep"))
     bb_metrics = _extract_body_battery_metrics(payloads.get("body_battery"), summary)
 
+    stress_vals = stress["values"] if isinstance(stress.get("values"), dict) else stress
     stress_avg = _to_int(
-        stress.get("overallStressLevel")
-        or stress.get("averageStressLevel")
+        stress_vals.get("overallStressLevel")
+        or stress_vals.get("averageStressLevel")
         or summary.get("averageStressLevel")
     )
     stress_max = _to_int(
-        stress.get("maxStressLevel") or summary.get("maxStressLevel")
+        stress_vals.get("maxStressLevel") or summary.get("maxStressLevel")
     )
-    high_stress_sec = stress.get("highStressDuration") or summary.get("highStressDuration")
+    high_stress_sec = stress_vals.get("highStressDuration") or summary.get("highStressDuration")
     stress_high_min = (
         _to_int(high_stress_sec / 60.0)
         if high_stress_sec is not None
-        else _to_int(stress.get("highStressMinutes"))
+        else _to_int(stress_vals.get("highStressMinutes"))
     )
 
     hrv_avg = _to_float(
@@ -193,7 +199,10 @@ def extract_daily_metrics(calendar_date: str, payloads: dict[str, Any]) -> dict[
     steps_val = None
     if isinstance(steps_raw, list) and steps_raw:
         total_steps = sum(
-            _to_int(item.get("steps")) or 0
+            _to_int(
+                item.get("totalSteps") if item.get("totalSteps") is not None else item.get("steps")
+            )
+            or 0
             for item in steps_raw
             if isinstance(item, dict)
         )
@@ -287,13 +296,39 @@ class GarminSyncClient:
             headers={"Authorization": f"ApiKey {self._api_key}"},
             timeout=15.0,
         )
+        if response.status_code in (502, 503, 504):
+            await asyncio.sleep(2.0)
+            response = await client.post(
+                f"{self._base_url}{TOKEN_EXCHANGE_PATH}",
+                headers={"Authorization": f"ApiKey {self._api_key}"},
+                timeout=15.0,
+            )
         response.raise_for_status()
-        data = response.json()
-        token = data.get("access_token") or data.get("token")
+
+        raw_text = response.text.strip().strip('"')
+        expires_in = 3300.0
+        token: str | None = None
+
+        if raw_text.startswith("{"):
+            data = response.json()
+            token = data.get("access_token") or data.get("token")
+            if data.get("expires_in"):
+                expires_in = float(data["expires_in"])
+        elif raw_text:
+            token = raw_text
+            parts = token.split(".")
+            if len(parts) == 3:
+                try:
+                    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+                    claims = json.loads(base64.urlsafe_b64decode(padded))
+                    if isinstance(claims.get("exp"), (int, float)):
+                        expires_in = max(60.0, float(claims["exp"]) - time.time())
+                except (ValueError, TypeError):
+                    pass
+
         if not token:
             raise ValueError("Garmin token exchange response missing access_token")
 
-        expires_in = float(data.get("expires_in") or 3300)
         self._bearer_token = str(token)
         self._token_expires_at = time.monotonic() + max(60.0, expires_in - 60.0)
         return self._bearer_token

@@ -193,3 +193,50 @@ def test_aw_sync_normalize_merge_and_offline_resilience(
     # Sync cursor must remain unchanged so offline events are retried next cycle
     saved_state = json.loads(state_path.read_text(encoding="utf-8"))
     assert saved_state["buckets"]["aw-watcher-window_PC"] == initial_cursor
+
+
+async def test_garmin_sync_text_plain_jwt_and_live_payload_shapes(tmp_path: Path) -> None:
+    """Support raw text/plain JWT token exchange and live Garmin nested data/values shapes."""
+    db = await init_db(str(tmp_path / "garmin_live_shapes.db"))
+    try:
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path.endswith("/token"):
+                return httpx.Response(200, text="eyJhbGciOiJSUzI1NiJ9.e30.sig", headers={"content-type": "text/plain"})
+            if "dailysummaries" in path:
+                assert "startDate=2026-12-03" in str(request.url)
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "calendarDate": "2026-12-03",
+                                "restingHeartRate": 56,
+                                "moderateIntensityMinutes": 20,
+                            }
+                        ]
+                    },
+                )
+            if "stress" in path:
+                return httpx.Response(
+                    200,
+                    json=[{"calendarDate": "2026-12-03", "values": {"overallStressLevel": 35, "highStressDuration": 4500}}],
+                )
+            if "steps" in path:
+                return httpx.Response(200, json=[{"calendarDate": "2026-12-03", "totalSteps": 7454}])
+            if "dailySleep" in path:
+                assert "date=2026-12-03" in str(request.url)
+                return httpx.Response(200, json={"sleepTimeSeconds": 18180})
+            return httpx.Response(200, json=[])
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+            garmin = GarminSyncClient(api_key="live-key", http_client=http_client)
+            res = await garmin.sync_date(db, "2026-12-03")
+            assert res["failed_endpoints"] == []
+            assert res["metrics"]["stress_avg"] == 35
+            assert res["metrics"]["stress_high_min"] == 75
+            assert res["metrics"]["steps"] == 7454
+            assert res["metrics"]["resting_hr"] == 56
+            assert res["metrics"]["sleep_duration_min"] == 303
+    finally:
+        await db.close()
