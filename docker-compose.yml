@@ -1,0 +1,47 @@
+services:
+  lifetracker-app:
+    build: .
+    container_name: lifetracker-app
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/lifetracker.db
+      GDRIVE_TOKEN_PATH: /app/secrets/gdrive_token.json
+    volumes:
+      - ./data:/data
+      - ./secrets:/app/secrets:ro
+    expose:
+      - "8000"
+    mem_limit: 512m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: lifetracker-caddy
+    depends_on:
+      - lifetracker-app
+    environment:
+      DUCKDNS_SUBDOMAIN: ${DUCKDNS_SUBDOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 128m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

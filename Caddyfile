@@ -1,0 +1,29 @@
+{$DUCKDNS_SUBDOMAIN}.duckdns.org {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+    }
+
+    handle /health {
+        reverse_proxy lifetracker-app:8000
+    }
+
+    handle /ingest/gps {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy lifetracker-app:8000
+    }
+
+    handle /ingest/pc {
+        request_body {
+            max_size 5MB
+        }
+        reverse_proxy lifetracker-app:8000
+    }
+
+    handle {
+        respond 404
+    }
+}
