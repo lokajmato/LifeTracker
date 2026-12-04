@@ -14,6 +14,7 @@ data/
 *.db-shm
 *.sqlite
 *.sqlite3
+lifetracker_inspect_*.html
 
 # Local Windows client configs
 clients/windows_aw_sync/config.json

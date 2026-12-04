@@ -113,27 +113,37 @@ async def test_build_inspect_html_report_escapes_untrusted_and_covers_all_sectio
             """
             INSERT INTO raw_gps_points (
                 device_id, recorded_at, local_date, lat, lon, horizontal_accuracy_m,
-                battery_level, motion_json, received_at
+                speed_mps, battery_level, motion_json, received_at
             ) VALUES (
                 'iphone', '2026-12-04T10:00:00+00:00', '2026-12-04', 49.20, 19.30,
-                12.0, 0.85, '["stationary"]', ?
+                12.0, -1.0, 0.85, '["stationary"]', ?
             )
             """,
             (now_iso,),
         )
 
-        # Untrusted XSS payload in window_title must be escaped!
+        # Untrusted XSS payload in window_title must be escaped, <30s app omitted,
+        # and web query/fragment stripped even on legacy rows.
         await db.execute(
             """
             INSERT INTO raw_pc_events (
                 device_id, bucket_type, started_at, duration_seconds, local_date,
                 app_name, window_title, url, is_afk, received_at
-            ) VALUES (
+            ) VALUES
+            (
                 'laptop-field', 'window', '2026-12-04T08:00:00+00:00', 1800, '2026-12-04',
                 'TIA.exe', '<script>alert(1)</script> Projekt', NULL, 0, ?
+            ),
+            (
+                'laptop-field', 'window', '2026-12-04T09:00:00+00:00', 10, '2026-12-04',
+                'microapp.exe', 'Quick Popup', NULL, 0, ?
+            ),
+            (
+                'laptop-field', 'web', '2026-12-04T09:05:00+00:00', 180, '2026-12-04',
+                'chrome.exe', 'localhost:53997/?code=secret_oauth', 'http://localhost:53997/?code=secret_oauth#tok', 0, ?
             )
             """,
-            (now_iso,),
+            (now_iso, now_iso, now_iso),
         )
 
         await db.execute(
@@ -142,6 +152,18 @@ async def test_build_inspect_html_report_escapes_untrusted_and_covers_all_sectio
                 calendar_date, sleep_duration_min, sleep_score, body_battery_morning_max,
                 body_battery_min, stress_avg, hrv_last_night_avg, hrv_status, resting_hr, steps, updated_at
             ) VALUES ('2026-12-04', 420, 80, 90, 32, 29, 55.0, 'BALANCED', 52, 6500, ?)
+            """,
+            (now_iso,),
+        )
+        await db.execute(
+            """
+            INSERT INTO garmin_raw_daily (calendar_date, endpoint_type, payload_json, fetched_at)
+            VALUES (
+                '2026-12-04',
+                'body_battery',
+                '[{"bodyBatteryValuesArray": [[1796397300000, 27]]}]',
+                ?
+            )
             """,
             (now_iso,),
         )
@@ -164,10 +186,16 @@ async def test_build_inspect_html_report_escapes_untrusted_and_covers_all_sectio
         assert "Posilnovna" in html_text
         assert "personal" in html_text
         assert "TIA.exe" in html_text
+        assert "microapp.exe" not in html_text
+        assert "-1.0 m/s" not in html_text
+        assert "secret_oauth" not in html_text
+        assert "http://localhost:53997/" in html_text
+        assert "aw-watcher-web" in html_text
+        assert "akt. 27 (16:15)" in html_text
         assert stats["work_entries_count"] == 2
         assert stats["confirmed_minutes"] == 240
         assert stats["draft_minutes"] == 90
-        assert stats["pc_active_minutes"] == 30.0
+        assert stats["pc_active_minutes"] == 30.2
         assert stats["garmin_days"] == 1
     finally:
         await db.close()

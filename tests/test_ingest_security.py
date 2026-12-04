@@ -357,3 +357,39 @@ async def test_ingest_rate_limiting(tmp_path: Path) -> None:
                 assert r.status_code == 200
             r4 = await client.post("/ingest/pc", json={"events": []}, headers=headers)
             assert r4.status_code == 429
+
+
+async def test_ingest_pc_strips_url_query_and_fragment(tmp_path: Path) -> None:
+    """Web URLs and URL-like Chrome titles must be stripped of query strings and fragments."""
+    app = create_app(_make_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/ingest/pc",
+                json={
+                    "events": [
+                        {
+                            "bucket_type": "web",
+                            "started_at": "2026-12-04T15:00:00Z",
+                            "duration_seconds": 120.0,
+                            "app_name": "chrome.exe",
+                            "window_title": "localhost:53997/?state=abc&code=secret123",
+                            "url": "http://localhost:53997/?state=abc&code=secret123#frag",
+                            "is_afk": False,
+                        }
+                    ]
+                },
+                headers={"Authorization": f"Bearer {PC_HOME_TOKEN}"},
+            )
+            assert resp.status_code == 200
+            assert resp.json() == {"inserted": 1, "skipped_duplicates": 0}
+
+            async with app.state.db.execute(
+                "SELECT window_title, url FROM raw_pc_events WHERE bucket_type = 'web'"
+            ) as cur:
+                row = await cur.fetchone()
+            assert row["url"] == "http://localhost:53997/"
+            assert row["window_title"] == "localhost:53997/"
+            assert "secret123" not in row["url"]
+            assert "secret123" not in row["window_title"]

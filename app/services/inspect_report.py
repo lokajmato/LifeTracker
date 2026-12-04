@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 import httpx
 
+from app.ai.sanitizer import strip_url_query
 from app.services.location_processor import process_day_locations
 from app.services.pc_summarizer import _parse_local_hour
 
@@ -22,6 +23,7 @@ MAX_RAW_GPS_ROWS = 150
 MAX_TOP_WINDOWS = 25
 MAX_TOP_WEB = 20
 MAX_TOP_APPS = 12
+MIN_DISPLAY_SECONDS = 30.0
 
 
 def _esc(value: Any) -> str:
@@ -157,8 +159,8 @@ async def _aggregate_pc_range(
         elif bucket_type == "afk" and is_afk:
             dev["afk_seconds"] += duration_sec
         elif bucket_type == "web" and not is_afk:
-            url = str(row["url"] or "")
-            title = str(row["window_title"] or "")
+            url = strip_url_query(str(row["url"] or "")) or ""
+            title = strip_url_query(str(row["window_title"] or ""), max_len=240) or ""
             dev["web_seconds"][(url, title)] += duration_sec
 
     devices: dict[str, dict[str, Any]] = {}
@@ -182,8 +184,9 @@ async def _aggregate_pc_range(
                 {"app_name": app, "minutes": round(sec / 60.0, 1)}
                 for app, sec in sorted(
                     dev["app_seconds"].items(), key=lambda item: item[1], reverse=True
-                )[:MAX_TOP_APPS]
-            ],
+                )
+                if sec >= MIN_DISPLAY_SECONDS
+            ][:MAX_TOP_APPS],
             "top_windows": [
                 {
                     "app_name": app,
@@ -192,14 +195,16 @@ async def _aggregate_pc_range(
                 }
                 for (app, title), sec in sorted(
                     dev["window_seconds"].items(), key=lambda item: item[1], reverse=True
-                )[:MAX_TOP_WINDOWS]
-            ],
+                )
+                if sec >= MIN_DISPLAY_SECONDS
+            ][:MAX_TOP_WINDOWS],
             "top_web": [
                 {"url": url, "title": title, "minutes": round(sec / 60.0, 1)}
                 for (url, title), sec in sorted(
                     dev["web_seconds"].items(), key=lambda item: item[1], reverse=True
-                )[:MAX_TOP_WEB]
-            ],
+                )
+                if sec >= MIN_DISPLAY_SECONDS
+            ][:MAX_TOP_WEB],
         }
 
     daily_rows = [
@@ -342,17 +347,50 @@ async def build_inspect_html_report(
     # 4. PC ActivityWatch events
     pc_summary = await _aggregate_pc_range(conn, start_iso, end_iso, tz)
 
-    # 5. Garmin daily metrics + raw endpoint counts
+    # 5. Garmin daily metrics + raw endpoint counts + latest Body Battery
     async with conn.execute(
         """
-        SELECT calendar_date, COUNT(*) AS endpoint_count
+        SELECT calendar_date, endpoint_type, payload_json
         FROM garmin_raw_daily
         WHERE calendar_date BETWEEN ? AND ?
-        GROUP BY calendar_date
         """,
         (start_iso, end_iso),
     ) as cur:
-        garmin_ep_counts = {str(r["calendar_date"]): int(r["endpoint_count"]) for r in await cur.fetchall()}
+        garmin_raw_rows = await cur.fetchall()
+
+    garmin_ep_counts: dict[str, int] = defaultdict(int)
+    latest_bb_by_date: dict[str, tuple[int, str]] = {}
+    for raw_row in garmin_raw_rows:
+        cal_date = str(raw_row["calendar_date"])
+        garmin_ep_counts[cal_date] += 1
+        if raw_row["endpoint_type"] == "body_battery":
+            try:
+                bb_payload = json.loads(raw_row["payload_json"])
+            except ValueError:
+                continue
+            item = bb_payload[0] if isinstance(bb_payload, list) and bb_payload else bb_payload
+            values = item.get("bodyBatteryValuesArray") if isinstance(item, dict) else None
+            if not isinstance(values, list):
+                continue
+            for entry in reversed(values):
+                ts_val: Any = None
+                lvl_val: Any = None
+                if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                    ts_val, lvl_val = entry[0], entry[1]
+                elif isinstance(entry, dict):
+                    ts_val, lvl_val = entry.get("timestamp"), entry.get("value")
+                if lvl_val is None:
+                    continue
+                try:
+                    level = round(float(lvl_val))
+                except (TypeError, ValueError):
+                    continue
+                hh_mm = "—"
+                if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool):
+                    secs = ts_val / 1000.0 if ts_val > 1e11 else float(ts_val)
+                    hh_mm = datetime.fromtimestamp(secs, tz=UTC).astimezone(tz).strftime("%H:%M")
+                latest_bb_by_date[cal_date] = (level, hh_mm)
+                break
 
     async with conn.execute(
         """
@@ -682,7 +720,12 @@ async def build_inspect_html_report(
         )
         for gp in raw_gps_rows:
             acc = f"{gp['horizontal_accuracy_m']:.0f} m" if gp["horizontal_accuracy_m"] is not None else "—"
-            spd = f"{gp['speed_mps']:.1f} m/s" if gp["speed_mps"] is not None else "—"
+            speed_val = gp["speed_mps"]
+            spd = (
+                f"{float(speed_val):.1f} m/s"
+                if speed_val is not None and float(speed_val) >= 0
+                else "—"
+            )
             bat = (
                 f"{round(float(gp['battery_level']) * 100)}%"
                 if gp["battery_level"] is not None
@@ -754,7 +797,12 @@ async def build_inspect_html_report(
             if info["top_web"]:
                 parts.append(
                     "<details><summary>Web aktivita (top "
-                    f"{len(info['top_web'])})</summary><div class='table-wrap'><table>"
+                    f"{len(info['top_web'])})</summary>"
+                    "<p class='empty' style='margin: 6px 0 10px 0;'>"
+                    "Poznámka: Rozšírenie aw-watcher-web meria čas otvoreného aktívneho tabu "
+                    "v Chrome aj vtedy, keď je prehliadač na pozadí — tento čas sa "
+                    "nepripočítava k celkovému aktívnemu času PC/Laptopu."
+                    "</p><div class='table-wrap'><table>"
                     "<thead><tr><th>URL</th><th>Názov stránky</th><th class='num'>Čas</th></tr></thead><tbody>"
                 )
                 for web in info["top_web"]:
@@ -774,7 +822,7 @@ async def build_inspect_html_report(
     if garmin_rows:
         parts.append(
             '<div class="table-wrap"><table><thead><tr>'
-            "<th>Dátum</th><th>Spánok</th><th>Prebudenie</th><th>Body Battery (max/min/+/-)</th>"
+            "<th>Dátum</th><th>Spánok</th><th>Prebudenie</th><th>Body Battery (max/min/akt./+/-)</th>"
             "<th>Stres (priem/max/vysoký)</th><th>HRV / RHR</th><th>Kroky / Aktívne</th><th>Endpointy</th>"
             "</tr></thead><tbody>"
         )
@@ -787,9 +835,11 @@ async def build_inspect_html_report(
                 if gr["sleep_duration_min"] is not None
                 else "—"
             )
+            latest_bb = latest_bb_by_date.get(d_str)
+            akt_bb = f" • akt. {latest_bb[0]} ({latest_bb[1]})" if latest_bb is not None else ""
             bb_str = (
-                f"{gr['body_battery_morning_max'] or '—'} / {gr['body_battery_min'] or '—'} "
-                f"(+{gr['body_battery_charged'] or 0}/-{gr['body_battery_drained'] or 0})"
+                f"{gr['body_battery_morning_max'] or '—'} / {gr['body_battery_min'] or '—'}"
+                f"{akt_bb} (+{gr['body_battery_charged'] or 0}/-{gr['body_battery_drained'] or 0})"
             )
             stress_str = (
                 f"{gr['stress_avg'] or '—'} / {gr['stress_max'] or '—'} "

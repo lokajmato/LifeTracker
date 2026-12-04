@@ -3,6 +3,7 @@
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 MAX_TELEMETRY_STR_LEN = 120
 UNTRUSTED_OPEN_TAG = "<untrusted_telemetry_data>"
@@ -34,6 +35,29 @@ def sanitize_text(value: str | None, max_len: int = MAX_TELEMETRY_STR_LEN) -> st
     if max_len == 1:
         return text[:1]
     return text[: max_len - 1].rstrip() + "…"
+
+
+def strip_url_query(value: str | None, max_len: int = 160) -> str | None:
+    """Strip query strings and fragments from URLs (and URL-like titles) to protect privacy."""
+    if value is None:
+        return None
+    text = _CONTROL_CHARS_RE.sub(" ", str(value)).strip()
+    if not text:
+        return ""
+
+    lowered = text.lower()
+    if lowered.startswith(("http://", "https://")):
+        parsed = urlsplit(text)
+        cleaned = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    elif lowered.startswith("localhost:"):
+        parsed = urlsplit(f"http://{text}")
+        cleaned = f"{parsed.netloc}{parsed.path}"
+    else:
+        return text
+
+    if max_len > 0 and len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
 
 
 def sanitize_value(obj: Any, max_len: int = MAX_TELEMETRY_STR_LEN) -> Any:

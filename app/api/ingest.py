@@ -10,6 +10,7 @@ import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from app.ai.sanitizer import strip_url_query
 from app.api.auth import require_gps_device, require_pc_device
 
 logger = logging.getLogger(__name__)
@@ -240,6 +241,12 @@ async def ingest_pc(
     rows: list[tuple[Any, ...]] = []
     for event in payload.events:
         started_at, local_date = _normalize_utc_and_local_date(event.started_at, tz_name)
+        event_url = strip_url_query(event.url) if event.url else event.url
+        event_title = (
+            strip_url_query(event.window_title, max_len=240)
+            if event.bucket_type == "web" and event.window_title
+            else event.window_title
+        )
         rows.append(
             (
                 device_id,
@@ -248,8 +255,8 @@ async def ingest_pc(
                 event.duration_seconds,
                 local_date,
                 event.app_name,
-                event.window_title,
-                event.url,
+                event_title,
+                event_url,
                 1 if event.is_afk else 0,
                 received_at,
             )
