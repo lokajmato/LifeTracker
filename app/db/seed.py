@@ -22,13 +22,35 @@ INITIAL_DOMAINS: tuple[tuple[str, str, str, int, int], ...] = (
 )
 
 
-async def seed_initial_data(conn: aiosqlite.Connection) -> None:
-    """Insert initial extensible domains idempotently.
+INITIAL_WORK_CATEGORIES: tuple[tuple[str, str, str, int, int], ...] = (
+    (
+        "montaz_zapajanie",
+        "Montáž / zapájanie",
+        "Fyzická montáž, zapájanie rozvádzačov, elektroinštalácia a oživovanie",
+        1,
+        10,
+    ),
+    (
+        "ele_projekcia",
+        "Ele-projekcia",
+        "Elektroprojekcia, schémy, EPLAN a projektová dokumentácia",
+        1,
+        20,
+    ),
+    (
+        "it_development",
+        "IT / development",
+        "PLC/HMI/SCADA programovanie, skriptovanie, vývoj softvéru a IT",
+        1,
+        30,
+    ),
+)
 
-    Projects and work_categories intentionally start empty and grow organically.
-    """
+
+async def seed_initial_data(conn: aiosqlite.Connection) -> None:
+    """Insert initial extensible domains and core work categories idempotently."""
     now_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    rows = [
+    domain_rows = [
         (code, display_name_sk, description, is_active, sort_order, now_utc)
         for code, display_name_sk, description, is_active, sort_order in INITIAL_DOMAINS
     ]
@@ -38,6 +60,18 @@ async def seed_initial_data(conn: aiosqlite.Connection) -> None:
             code, display_name_sk, description, is_active, sort_order, created_at
         ) VALUES (?, ?, ?, ?, ?, ?)
         """,
-        rows,
+        domain_rows,
+    )
+    category_rows = [
+        (code, display_name_sk, description, is_work, sort_order, now_utc)
+        for code, display_name_sk, description, is_work, sort_order in INITIAL_WORK_CATEGORIES
+    ]
+    await conn.executemany(
+        """
+        INSERT OR IGNORE INTO work_categories (
+            code, display_name_sk, description, is_work, sort_order, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        category_rows,
     )
     await conn.commit()

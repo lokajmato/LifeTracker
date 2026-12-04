@@ -6,7 +6,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Any
 
@@ -18,12 +18,27 @@ logger = logging.getLogger(__name__)
 MAX_ACCURACY_M = 150.0
 STAY_RADIUS_M = 150.0
 STAY_MIN_DURATION_SECONDS = 15 * 60
+STAY_DEPARTURE_GAP_MIN_SECONDS = 20 * 60
+DRIVING_SPEED_MIN_MPS = 3.0
+DEPARTURE_PROOF_DISTANCE_M = 1500.0
 TRAVEL_MIN_DISTANCE_M = 500.0
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/reverse"
 NOMINATIM_USER_AGENT = "LifeTracker/0.1 (personal self-hosted tracker)"
 
 _EARTH_RADIUS_M = 6_371_000.0
 _last_nominatim_call_monotonic: float = 0.0
+
+
+def _parse_motions(motion_json: str | None) -> tuple[str, ...]:
+    if not motion_json:
+        return ()
+    try:
+        parsed = json.loads(motion_json)
+        if isinstance(parsed, list):
+            return tuple(str(x).strip().lower() for x in parsed if str(x).strip())
+    except ValueError:
+        pass
+    return ()
 
 
 @dataclass(frozen=True)
@@ -35,6 +50,14 @@ class GPSPoint:
     lat: float
     lon: float
     accuracy_m: float | None = None
+    speed_mps: float | None = None
+    motions: tuple[str, ...] = ()
+
+
+def _is_driving_point(point: GPSPoint) -> bool:
+    if point.speed_mps is not None and point.speed_mps >= DRIVING_SPEED_MIN_MPS:
+        return True
+    return any(m in {"driving", "automotive"} for m in point.motions)
 
 
 @dataclass(frozen=True)
@@ -86,11 +109,18 @@ def _path_distance_meters(points: list[GPSPoint]) -> float:
     return total
 
 
-def _build_travel_segment(slice_points: list[GPSPoint]) -> RawSegment | None:
+def _build_travel_segment(
+    slice_points: list[GPSPoint],
+    start_override: tuple[datetime, str] | None = None,
+) -> RawSegment | None:
     """Build a travel segment from a non-empty point slice if thresholds are met."""
     if len(slice_points) < 2:
         return None
-    duration_sec = (slice_points[-1].ts - slice_points[0].ts).total_seconds()
+    start_ts = slice_points[0].ts
+    start_iso = slice_points[0].recorded_at
+    if start_override is not None and start_override[0] > start_ts:
+        start_ts, start_iso = start_override
+    duration_sec = (slice_points[-1].ts - start_ts).total_seconds()
     if duration_sec < 60:
         return None
     distance_m = _path_distance_meters(slice_points)
@@ -98,7 +128,7 @@ def _build_travel_segment(slice_points: list[GPSPoint]) -> RawSegment | None:
         return None
     return RawSegment(
         segment_type="travel",
-        started_at=slice_points[0].recorded_at,
+        started_at=start_iso,
         ended_at=slice_points[-1].recorded_at,
         duration_minutes=max(1, round(duration_sec / 60.0)),
         distance_km=round(distance_m / 1000.0, 2),
@@ -110,18 +140,18 @@ def cluster_day_points(
     ongoing_until_utc: datetime | None = None,
 ) -> list[RawSegment]:
     """Cluster chronological GPS points into stay-points and travel segments."""
+    all_sorted = sorted(points, key=lambda p: p.ts)
     valid = [
         p
-        for p in points
+        for p in all_sorted
         if p.accuracy_m is None or p.accuracy_m <= MAX_ACCURACY_M
     ]
-    valid.sort(key=lambda p: p.ts)
 
     n = len(valid)
     if n == 0 or (n < 2 and ongoing_until_utc is None):
         return []
 
-    stays_with_bounds: list[tuple[int, int, RawSegment]] = []
+    stays_with_bounds: list[tuple[int, int, RawSegment, datetime]] = []
     i = 0
     while i < n:
         j = i + 1
@@ -131,20 +161,62 @@ def cluster_day_points(
         end_idx = j - 1
         effective_end_ts = valid[end_idx].ts
         effective_end_iso = valid[end_idx].recorded_at
+        cluster = valid[i:j]
+        has_driving = any(_is_driving_point(p) for p in cluster)
         is_ongoing_tail = False
+
+        # Rule A: only close an open tail as an ongoing stay when not driving and not already departed.
+        later_departure_exists = any(
+            p.ts > valid[end_idx].ts
+            and haversine_meters(valid[end_idx].lat, valid[end_idx].lon, p.lat, p.lon)
+            > DEPARTURE_PROOF_DISTANCE_M
+            for p in all_sorted
+        )
         if (
             end_idx == n - 1
             and ongoing_until_utc is not None
             and ongoing_until_utc > valid[end_idx].ts
             and (ongoing_until_utc - valid[i].ts).total_seconds() <= 16 * 3600
+            and not has_driving
+            and not later_departure_exists
         ):
             effective_end_ts = ongoing_until_utc
             effective_end_iso = ongoing_until_utc.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             is_ongoing_tail = True
 
+        # Rule B: in iOS Significant mode, stationary stays often emit no new points until departure.
+        elif (
+            j < n
+            and not has_driving
+            and (end_idx > i or "stationary" in valid[i].motions)
+        ):
+            dep_pt = next(
+                (
+                    p
+                    for p in all_sorted
+                    if p.ts > valid[end_idx].ts
+                    and haversine_meters(valid[end_idx].lat, valid[end_idx].lon, p.lat, p.lon)
+                    > max(STAY_RADIUS_M, float(p.accuracy_m or 0.0))
+                ),
+                valid[j],
+            )
+            gap_sec = (dep_pt.ts - valid[end_idx].ts).total_seconds()
+            if gap_sec >= STAY_DEPARTURE_GAP_MIN_SECONDS:
+                dist_m = haversine_meters(
+                    valid[end_idx].lat, valid[end_idx].lon, dep_pt.lat, dep_pt.lon
+                )
+                est_travel_sec = min(gap_sec, max(120.0, dist_m / 10.0))
+                inferred_end_ts = dep_pt.ts - timedelta(seconds=est_travel_sec)
+                if inferred_end_ts > effective_end_ts:
+                    effective_end_ts = inferred_end_ts
+                    effective_end_iso = inferred_end_ts.astimezone(UTC).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
+
         duration_sec = (effective_end_ts - valid[i].ts).total_seconds()
-        if (end_idx > i or is_ongoing_tail) and duration_sec >= STAY_MIN_DURATION_SECONDS:
-            cluster = valid[i:j]
+        if (end_idx > i or is_ongoing_tail or effective_end_ts > valid[end_idx].ts) and (
+            duration_sec >= STAY_MIN_DURATION_SECONDS
+        ):
             stay = RawSegment(
                 segment_type="stay",
                 started_at=valid[i].recorded_at,
@@ -153,12 +225,12 @@ def cluster_day_points(
                 center_lat=float(median([p.lat for p in cluster])),
                 center_lon=float(median([p.lon for p in cluster])),
             )
-            stays_with_bounds.append((i, end_idx, stay))
+            stays_with_bounds.append((i, end_idx, stay, effective_end_ts))
             i = j
         else:
             i += 1
 
-    segments: list[RawSegment] = [stay for _, _, stay in stays_with_bounds]
+    segments: list[RawSegment] = [stay for _, _, stay, _ in stays_with_bounds]
 
     if not stays_with_bounds:
         travel = _build_travel_segment(valid)
@@ -176,16 +248,26 @@ def cluster_day_points(
     # Inter-stay travel segments (including boundary points of adjacent stays)
     for idx in range(len(stays_with_bounds) - 1):
         prev_end = stays_with_bounds[idx][1]
+        prev_stay = stays_with_bounds[idx][2]
+        prev_end_ts = stays_with_bounds[idx][3]
         next_start = stays_with_bounds[idx + 1][0]
         if next_start > prev_end:
-            travel = _build_travel_segment(valid[prev_end : next_start + 1])
+            travel = _build_travel_segment(
+                valid[prev_end : next_start + 1],
+                start_override=(prev_end_ts, prev_stay.ended_at),
+            )
             if travel is not None:
                 segments.append(travel)
 
     # Trailing travel after last stay
     last_end = stays_with_bounds[-1][1]
+    last_stay = stays_with_bounds[-1][2]
+    last_end_ts = stays_with_bounds[-1][3]
     if last_end < n - 1:
-        travel = _build_travel_segment(valid[last_end:n])
+        travel = _build_travel_segment(
+            valid[last_end:n],
+            start_override=(last_end_ts, last_stay.ended_at),
+        )
         if travel is not None:
             segments.append(travel)
 
@@ -302,7 +384,7 @@ async def process_day_locations(
     """Cluster raw GPS points for local_date into location_segments idempotently."""
     async with conn.execute(
         """
-        SELECT recorded_at, lat, lon, horizontal_accuracy_m
+        SELECT recorded_at, lat, lon, horizontal_accuracy_m, speed_mps, motion_json
         FROM raw_gps_points
         WHERE local_date = ?
         ORDER BY recorded_at ASC
@@ -322,6 +404,8 @@ async def process_day_locations(
                 if row["horizontal_accuracy_m"] is not None
                 else None
             ),
+            speed_mps=(float(row["speed_mps"]) if row["speed_mps"] is not None else None),
+            motions=_parse_motions(row["motion_json"]),
         )
         for row in raw_rows
     ]

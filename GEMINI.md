@@ -14,7 +14,7 @@ This file serves as the **living baseline** for the **LifeTracker** project. It 
 - **PC activity** from two Windows machines (Windows 11 desktop at home + Windows 10 field laptop) via ActivityWatch (window, AFK, and Chrome `aw-watcher-web` extension),
 - **Health & recovery telemetry** from Garmin watches via the official Garmin Connect Personal API (Body Battery, stress, HRV, sleep, heart rate, steps, activities).
 
-Every evening at **20:30 (`Europe/Bratislava`)**, a Telegram AI companion powered by **Gemini 4 Hydrogen** reviews the day together with an automatically computed **7–14 day workload & recovery trend**, supports **fuzzy time allocation** across projects via text or voice messages, helps detect overwork/burnout patterns early, answers ad-hoc analytical queries anytime, and exports structured summaries + backups to Google Drive.
+Every evening at **20:30 (`Europe/Bratislava`)**, a Telegram AI companion powered by **Gemini 4 Hydrogen** conducts a terse, work-only review of the day's projects and hours (GPS + PC/Laptop anchors, omitting Garmin/rest chatter unless the user explicitly asks), supports **fuzzy time allocation** across projects via text or voice messages, answers ad-hoc analytical queries anytime, and exports structured summaries + backups to Google Drive.
 
 If the user misses the 20:30 review (e.g., still onsite or asleep), the bot does not nag at night. Instead, it performs a **morning Garmin wake-up catch-up** (polling Garmin sleep every 15 minutes between 06:00–11:00 only when yesterday's review is unconfirmed, triggering once ~15–20 minutes after wake-up, with a 09:30 fallback).
 
@@ -22,7 +22,7 @@ Project time tracking uses **two extensible top-level domains** (`domains` table
 1. `client_work` (*Pracovné projekty*) — paid client projects, commissioning, programming, travel.
 2. `personal_projects` (*Osobné projekty*) — personal engineering projects (such as developing LifeTracker).
 
-Free time / personal places (`known_places.place_type = 'personal'`) and PC browsing/procrastination are excluded from `work_entries` so project totals stay clean, while raw GPS/PC/Garmin telemetry remains available for burnout and recovery analysis. Specific activity categories (`work_categories`) are **learned adaptively** during the Sunday 19:00 weekly reflection (`thinking_level="HIGH"`) and applied only after user approval.
+Free time / personal places (`known_places.place_type = 'personal'`) and PC browsing/procrastination are excluded from `work_entries` so project totals stay clean, while raw GPS/PC/Garmin telemetry remains available for `/today`, `/inspect`, `/week`, and explicit queries. Three core activity categories (`work_categories`) are seeded out of the box (`montaz_zapajanie`, `ele_projekcia`, `it_development`) for immediate work tagging, while additional categories can still be proposed during the Sunday 19:00 reflection (`thinking_level="HIGH"`) after user approval.
 
 ### Reference Documentation (Read Before Implementing)
 

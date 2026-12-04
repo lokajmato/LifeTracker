@@ -157,3 +157,81 @@ def test_cluster_ongoing_stay_with_significant_mode() -> None:
     assert ongoing[0].segment_type == "stay"
     assert ongoing[0].duration_minutes == 45
     assert ongoing[0].ended_at == "2026-12-04T14:30:00Z"
+
+
+def test_significant_mode_stay_and_no_fake_driving_stay() -> None:
+    """Detect Significant-mode stay closed by departure gap and never turn driving point into stay."""
+    pts = [
+        # Stay at client site Mokrad (stationary points 13:45..13:56 UTC)
+        GPSPoint(
+            "2026-12-04T13:45:00Z",
+            datetime(2026, 12, 4, 13, 45, 0, tzinfo=UTC),
+            49.22940,
+            19.30502,
+            16.0,
+            -1.0,
+            ("stationary",),
+        ),
+        GPSPoint(
+            "2026-12-04T13:56:22Z",
+            datetime(2026, 12, 4, 13, 56, 22, tzinfo=UTC),
+            49.22938,
+            19.30507,
+            14.0,
+            -1.0,
+            (),
+        ),
+        # Departure coarse driving point + Mid-route driving point + Oravsky Podzamok 13 m/s driving
+        GPSPoint(
+            "2026-12-04T17:23:47Z",
+            datetime(2026, 12, 4, 17, 23, 47, tzinfo=UTC),
+            49.23362,
+            19.32262,
+            1414.0,
+            -1.0,
+            ("driving",),
+        ),
+        GPSPoint(
+            "2026-12-04T17:29:15Z",
+            datetime(2026, 12, 4, 17, 29, 15, tzinfo=UTC),
+            49.25853,
+            19.35364,
+            107.0,
+            -1.0,
+            ("driving",),
+        ),
+        GPSPoint(
+            "2026-12-04T17:34:29Z",
+            datetime(2026, 12, 4, 17, 34, 29, tzinfo=UTC),
+            49.29458,
+            19.35041,
+            25.0,
+            13.0,
+            ("driving",),
+        ),
+        # Later coarse arrival point in Lokca (8.8 km away)
+        GPSPoint(
+            "2026-12-04T17:45:34Z",
+            datetime(2026, 12, 4, 17, 45, 34, tzinfo=UTC),
+            49.36229,
+            19.41032,
+            4292.0,
+            -1.0,
+            ("driving",),
+        ),
+    ]
+
+    segments = cluster_day_points(
+        pts, ongoing_until_utc=datetime(2026, 12, 4, 19, 30, 0, tzinfo=UTC)
+    )
+    stays = [s for s in segments if s.segment_type == "stay"]
+    travels = [s for s in segments if s.segment_type == "travel"]
+
+    assert len(stays) == 1
+    assert stays[0].started_at == "2026-12-04T13:45:00Z"
+    assert stays[0].duration_minutes >= 200
+    assert haversine_meters(stays[0].center_lat or 0, stays[0].center_lon or 0, 49.22940, 19.30502) < 50
+
+    assert len(travels) == 1
+    assert travels[0].started_at == stays[0].ended_at
+    assert travels[0].ended_at == "2026-12-04T17:34:29Z"
