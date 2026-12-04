@@ -364,12 +364,14 @@ class LifeTrackerAgent:
         is_morning_catchup: bool = False,
     ) -> str:
         """Prepare timeline + 7-14d trends and generate the Slovak review prompt."""
+        ongoing_until = datetime.now(UTC) if local_date == self._today_local() else None
         async with httpx.AsyncClient() as client:
             await process_day_locations(
                 self.conn,
                 local_date,
                 http_client=client,
                 enable_nominatim=True,
+                ongoing_until_utc=ongoing_until,
             )
 
         context_data = await self.build_day_context(local_date)

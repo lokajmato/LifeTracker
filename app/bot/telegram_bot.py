@@ -253,12 +253,14 @@ async def format_today_snapshot(
             except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("On-demand /today Garmin sync failed: %s", exc)
 
+    ongoing_until = datetime.now(UTC) if local_date == today_local else None
     async with httpx.AsyncClient() as client:
         segments = await process_day_locations(
             conn,
             local_date,
             http_client=client,
             enable_nominatim=enable_nominatim,
+            ongoing_until_utc=ongoing_until,
         )
     pc = await summarize_day_pc(conn, local_date, tz_name=tz_name)
 

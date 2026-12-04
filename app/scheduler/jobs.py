@@ -153,7 +153,13 @@ async def run_evening_pre_review_job(
     current_utc = now_utc or datetime.now(UTC)
     today_local = current_utc.astimezone(ZoneInfo(settings.app_timezone)).date().isoformat()
     async with httpx.AsyncClient() as client:
-        await process_day_locations(conn, today_local, http_client=client, enable_nominatim=True)
+        await process_day_locations(
+            conn,
+            today_local,
+            http_client=client,
+            enable_nominatim=True,
+            ongoing_until_utc=current_utc,
+        )
 
 
 async def run_evening_review_job(

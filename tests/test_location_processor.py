@@ -134,3 +134,26 @@ async def test_process_day_locations_known_places_personal_and_nominatim_cache(
         assert json.loads(cached_row["raw_json"])["address"]["city"] == "Dolny Kubin"
     finally:
         await db.close()
+
+
+def test_cluster_ongoing_stay_with_significant_mode() -> None:
+    """When stationary in Significant mode with no departure point yet, ongoing_until_utc closes the stay."""
+    from datetime import UTC, datetime
+
+    from app.services.location_processor import GPSPoint, cluster_day_points
+
+    arrived = datetime(2026, 12, 4, 13, 45, 0, tzinfo=UTC)
+    pt_after_10m = datetime(2026, 12, 4, 13, 55, 0, tzinfo=UTC)
+    now_utc = datetime(2026, 12, 4, 14, 30, 0, tzinfo=UTC)
+
+    pts = [
+        GPSPoint("2026-12-04T13:45:00Z", arrived, 49.2295, 19.3052, 20.0),
+        GPSPoint("2026-12-04T13:55:00Z", pt_after_10m, 49.2296, 19.3051, 20.0),
+    ]
+    assert cluster_day_points(pts) == []
+
+    ongoing = cluster_day_points(pts, ongoing_until_utc=now_utc)
+    assert len(ongoing) == 1
+    assert ongoing[0].segment_type == "stay"
+    assert ongoing[0].duration_minutes == 45
+    assert ongoing[0].ended_at == "2026-12-04T14:30:00Z"

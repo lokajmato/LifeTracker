@@ -264,6 +264,24 @@ async def test_ingest_pc_valid_idempotent_and_security(
     assert resp2.status_code == 200
     assert resp2.json() == {"inserted": 1, "skipped_duplicates": 1}
 
+    # Same window event with a larger duration_seconds must update the stored duration.
+    longer_event = dict(batch1["events"][0], duration_seconds=642.0)
+    resp_upd = await client.post(
+        "/ingest/pc",
+        json={"events": [longer_event]},
+        headers={"Authorization": f"Bearer {PC_HOME_TOKEN}"},
+    )
+    assert resp_upd.status_code == 200
+    assert resp_upd.json() == {"inserted": 1, "skipped_duplicates": 0}
+    async with app.state.db.execute(
+        """
+        SELECT duration_seconds FROM raw_pc_events
+        WHERE device_id = 'pc-home' AND bucket_type = 'window'
+          AND started_at = '2026-12-02T14:05:12Z'
+        """
+    ) as cur:
+        assert (await cur.fetchone())["duration_seconds"] == pytest.approx(642.0)
+
     # laptop-field token must bind device_id='laptop-field' even with spoofed field.
     laptop_batch = {
         "device_id": "pc-home",

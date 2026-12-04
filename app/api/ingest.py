@@ -260,10 +260,17 @@ async def ingest_pc(
         changes_before = db.total_changes
         await db.executemany(
             """
-            INSERT OR IGNORE INTO raw_pc_events (
+            INSERT INTO raw_pc_events (
                 device_id, bucket_type, started_at, duration_seconds,
                 local_date, app_name, window_title, url, is_afk, received_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id, bucket_type, started_at) DO UPDATE SET
+                duration_seconds = excluded.duration_seconds,
+                app_name = COALESCE(excluded.app_name, raw_pc_events.app_name),
+                window_title = COALESCE(excluded.window_title, raw_pc_events.window_title),
+                url = COALESCE(excluded.url, raw_pc_events.url),
+                received_at = excluded.received_at
+            WHERE excluded.duration_seconds > raw_pc_events.duration_seconds
             """,
             rows,
         )

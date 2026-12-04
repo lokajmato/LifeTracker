@@ -105,7 +105,10 @@ def _build_travel_segment(slice_points: list[GPSPoint]) -> RawSegment | None:
     )
 
 
-def cluster_day_points(points: list[GPSPoint]) -> list[RawSegment]:
+def cluster_day_points(
+    points: list[GPSPoint],
+    ongoing_until_utc: datetime | None = None,
+) -> list[RawSegment]:
     """Cluster chronological GPS points into stay-points and travel segments."""
     valid = [
         p
@@ -115,7 +118,7 @@ def cluster_day_points(points: list[GPSPoint]) -> list[RawSegment]:
     valid.sort(key=lambda p: p.ts)
 
     n = len(valid)
-    if n < 2:
+    if n == 0 or (n < 2 and ongoing_until_utc is None):
         return []
 
     stays_with_bounds: list[tuple[int, int, RawSegment]] = []
@@ -126,13 +129,26 @@ def cluster_day_points(points: list[GPSPoint]) -> list[RawSegment]:
             j += 1
 
         end_idx = j - 1
-        duration_sec = (valid[end_idx].ts - valid[i].ts).total_seconds()
-        if end_idx > i and duration_sec >= STAY_MIN_DURATION_SECONDS:
+        effective_end_ts = valid[end_idx].ts
+        effective_end_iso = valid[end_idx].recorded_at
+        is_ongoing_tail = False
+        if (
+            end_idx == n - 1
+            and ongoing_until_utc is not None
+            and ongoing_until_utc > valid[end_idx].ts
+            and (ongoing_until_utc - valid[i].ts).total_seconds() <= 16 * 3600
+        ):
+            effective_end_ts = ongoing_until_utc
+            effective_end_iso = ongoing_until_utc.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            is_ongoing_tail = True
+
+        duration_sec = (effective_end_ts - valid[i].ts).total_seconds()
+        if (end_idx > i or is_ongoing_tail) and duration_sec >= STAY_MIN_DURATION_SECONDS:
             cluster = valid[i:j]
             stay = RawSegment(
                 segment_type="stay",
                 started_at=valid[i].recorded_at,
-                ended_at=valid[end_idx].recorded_at,
+                ended_at=effective_end_iso,
                 duration_minutes=max(1, round(duration_sec / 60.0)),
                 center_lat=float(median([p.lat for p in cluster])),
                 center_lon=float(median([p.lon for p in cluster])),
@@ -281,6 +297,7 @@ async def process_day_locations(
     local_date: str,
     http_client: httpx.AsyncClient | None = None,
     enable_nominatim: bool = True,
+    ongoing_until_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Cluster raw GPS points for local_date into location_segments idempotently."""
     async with conn.execute(
@@ -317,7 +334,7 @@ async def process_day_locations(
     ) as cursor:
         known_places = [dict(row) for row in await cursor.fetchall()]
 
-    raw_segments = cluster_day_points(gps_points)
+    raw_segments = cluster_day_points(gps_points, ongoing_until_utc=ongoing_until_utc)
 
     created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     await conn.execute("DELETE FROM location_segments WHERE local_date = ?", (local_date,))

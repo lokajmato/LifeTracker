@@ -333,31 +333,42 @@ async def test_developer_log_redaction_and_today_ux_improvements(tmp_path: Path)
     db_path = tmp_path / "today_ux.db"
     db = await init_db(str(db_path))
     try:
-        # 5 GPS points spanning 8 minutes (< 15 min stay threshold) + PC + Laptop + Garmin BB
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+
+        now_utc = datetime.now(UTC)
+        today_local = now_utc.astimezone(ZoneInfo("Europe/Bratislava")).date().isoformat()
+        t1 = (now_utc - timedelta(minutes=8)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        t2 = (now_utc - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 2 GPS points spanning 8 minutes (< 15 min stay threshold) + PC + Laptop + Garmin BB
         await db.execute(
             """
             INSERT INTO raw_gps_points (
                 device_id, recorded_at, local_date, lat, lon, horizontal_accuracy_m, received_at
             ) VALUES
-            ('iphone', '2026-12-04T13:00:00Z', '2026-12-04', 49.2, 19.3, 10.0, '2026-12-04T13:01:00Z'),
-            ('iphone', '2026-12-04T13:08:00Z', '2026-12-04', 49.2, 19.3, 10.0, '2026-12-04T13:09:00Z')
-            """
+            ('iphone', ?, ?, 49.2, 19.3, 10.0, ?),
+            ('iphone', ?, ?, 49.2, 19.3, 10.0, ?)
+            """,
+            (t1, today_local, t1, t2, today_local, t2),
         )
         await db.execute(
             """
             INSERT INTO raw_pc_events (
                 device_id, bucket_type, started_at, duration_seconds, local_date,
                 app_name, window_title, is_afk, received_at
-            ) VALUES ('laptop-field', 'window', '2026-12-04T13:00:00Z', 4500, '2026-12-04',
-                      'Code.exe', 'LifeTracker', 0, '2026-12-04T13:15:00Z')
-            """
+            ) VALUES ('laptop-field', 'window', ?, 4500, ?,
+                      'Code.exe', 'LifeTracker', 0, ?)
+            """,
+            (t1, today_local, t2),
         )
         await db.execute(
             """
             INSERT INTO garmin_raw_daily (calendar_date, endpoint_type, payload_json, fetched_at)
-            VALUES ('2026-12-04', 'body_battery', ?, '2026-12-04T13:15:00Z')
+            VALUES (?, 'body_battery', ?, ?)
             """,
             (
+                today_local,
                 json.dumps(
                     [
                         {
@@ -368,20 +379,22 @@ async def test_developer_log_redaction_and_today_ux_improvements(tmp_path: Path)
                         }
                     ]
                 ),
+                t2,
             ),
         )
         await db.execute(
             """
             INSERT INTO garmin_metrics_daily (
                 calendar_date, body_battery_morning_max, body_battery_min, stress_avg, updated_at
-            ) VALUES ('2026-12-04', 58, 17, 25, '2026-12-04T13:15:00Z')
-            """
+            ) VALUES (?, 58, 17, 25, ?)
+            """,
+            (today_local, t2),
         )
         await db.commit()
 
         settings = Settings(database_path=str(db_path))
         today_text = await format_today_snapshot(
-            db, settings, target_date="2026-12-04", enable_nominatim=False
+            db, settings, target_date=today_local, enable_nominatim=False
         )
         assert "Zatiaľ 2 GPS bodov" in today_text
         assert "od 15 min" in today_text
