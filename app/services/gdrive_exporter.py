@@ -711,13 +711,17 @@ class GoogleDriveExporter:
         for snap_date in snapshot_dates:
             await conn.execute(
                 """
-                UPDATE daily_reviews
-                SET exported_to_gdrive_at = ?,
-                    status = CASE WHEN status = 'confirmed' THEN 'exported' ELSE status END,
-                    updated_at = ?
-                WHERE local_date = ?
+                INSERT INTO daily_reviews (local_date, status, exported_to_gdrive_at, updated_at)
+                VALUES (?, 'pending', ?, ?)
+                ON CONFLICT(local_date) DO UPDATE SET
+                    exported_to_gdrive_at = excluded.exported_to_gdrive_at,
+                    status = CASE
+                        WHEN daily_reviews.status = 'confirmed' THEN 'exported'
+                        ELSE daily_reviews.status
+                    END,
+                    updated_at = excluded.updated_at
                 """,
-                (now_iso, now_iso, snap_date),
+                (snap_date, now_iso, now_iso),
             )
 
         await conn.commit()

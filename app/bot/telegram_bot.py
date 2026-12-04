@@ -519,7 +519,15 @@ async def format_system_status(
     async with conn.execute("SELECT MAX(fetched_at) AS ts FROM garmin_raw_daily") as cur:
         garmin_ts = (await cur.fetchone())["ts"]
 
-    async with conn.execute("SELECT MAX(exported_to_gdrive_at) AS ts FROM daily_reviews") as cur:
+    async with conn.execute(
+        """
+        SELECT MAX(ts) AS ts FROM (
+            SELECT MAX(exported_to_gdrive_at) AS ts FROM daily_reviews
+            UNION ALL
+            SELECT MAX(exported_to_gdrive_at) AS ts FROM work_entries
+        )
+        """
+    ) as cur:
         gdrive_ts = (await cur.fetchone())["ts"]
 
     db_line = "• SQLite databáza: in-memory"

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from app.bot.telegram_bot import format_system_status
 from app.config import Settings
 from app.db.connection import init_db
 from app.scheduler.jobs import run_nightly_gdrive_export_job
@@ -435,3 +436,36 @@ def test_gdrive_auth_setup_cli_and_missing_secret(
     assert ok_exit == 0
     assert out_token.is_file()
     assert "fake-refresh" in out_token.read_text(encoding="utf-8")
+
+
+async def test_export_without_daily_review_records_status_timestamp(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty_review.db"
+    db = await init_db(str(db_path))
+    try:
+        settings = Settings(
+            database_path=str(db_path),
+            gdrive_token_path=str(tmp_path / "unused.json"),
+            gdrive_spreadsheet_name="LifeTracker_Log",
+        )
+        exporter = GoogleDriveExporter(
+            settings,
+            drive_service=_FakeDriveService(),
+            sheets_service=_FakeSheetsService(),
+        )
+        run_time = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)
+        res = await exporter.run_nightly_export(db, now_utc=run_time)
+        assert res["status"] == "ok"
+
+        async with db.execute(
+            "SELECT status, exported_to_gdrive_at FROM daily_reviews WHERE local_date = '2026-12-03'"
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        assert row["status"] == "pending"
+        assert row["exported_to_gdrive_at"] is not None
+
+        status_text = await format_system_status(db, settings, enable_nominatim=False)
+        assert "Google Drive export: zatiaľ nič" not in status_text
+        assert "Google Drive export: 2026-12-04 16:00" in status_text
+    finally:
+        await db.close()
