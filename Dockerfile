@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd --system appuser && useradd --system --gid appuser --home /app appuser \
+RUN groupadd --gid 1000 appuser && useradd --uid 1000 --gid 1000 --home /app --shell /usr/sbin/nologin appuser \
     && mkdir -p /data /app/secrets \
     && chown -R appuser:appuser /data /app/secrets
 
