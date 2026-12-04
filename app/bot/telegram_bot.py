@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -17,8 +16,13 @@ from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from app.ai.agent import LifeTrackerAgent
+from app.ai.sanitizer import sanitize_text
 from app.config import Settings
-from app.services.location_processor import process_day_locations
+from app.services.location_processor import (
+    match_known_place,
+    process_day_locations,
+    reverse_geocode_cached,
+)
 from app.services.pc_summarizer import summarize_day_pc
 from app.services.trend_analyzer import compute_workload_and_recovery_trends
 
@@ -294,12 +298,64 @@ async def format_week_summary(
     return "\n".join(lines)
 
 
-async def format_system_status(conn: aiosqlite.Connection, settings: Settings) -> str:
+async def format_system_status(
+    conn: aiosqlite.Connection,
+    settings: Settings,
+    enable_nominatim: bool = True,
+) -> str:
     """Return Slovak health summary of device sync timestamps, DB size, and RAM."""
     tz_name = settings.app_timezone
+    tz = ZoneInfo(tz_name)
 
-    async with conn.execute("SELECT MAX(received_at) AS ts FROM raw_gps_points") as cur:
-        gps_ts = (await cur.fetchone())["ts"]
+    async with conn.execute(
+        "SELECT lat, lon, received_at FROM raw_gps_points ORDER BY recorded_at DESC LIMIT 1"
+    ) as cur:
+        gps_row = await cur.fetchone()
+
+    gps_ts = gps_row["received_at"] if gps_row is not None else None
+    gps_location_str = ""
+    if gps_row is not None:
+        lat = float(gps_row["lat"])
+        lon = float(gps_row["lon"])
+        async with conn.execute(
+            "SELECT id, name, place_type, lat, lon, radius_m FROM known_places"
+        ) as cur:
+            known_places = [dict(r) for r in await cur.fetchall()]
+        matched = match_known_place(lat, lon, known_places)
+        if matched is not None:
+            gps_location_str = sanitize_text(matched["name"], max_len=70)
+        else:
+            resolved_label: str | None = None
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    display_name = await reverse_geocode_cached(
+                        conn,
+                        lat,
+                        lon,
+                        http_client=client,
+                        enable_nominatim=enable_nominatim,
+                    )
+                    await conn.commit()
+                async with conn.execute(
+                    "SELECT road, city FROM geocoding_cache WHERE lat_grid = ? AND lon_grid = ?",
+                    (round(lat, 3), round(lon, 3)),
+                ) as cur:
+                    cache_row = await cur.fetchone()
+                if cache_row is not None and (cache_row["road"] or cache_row["city"]):
+                    parts = [p for p in (cache_row["road"], cache_row["city"]) if p]
+                    resolved_label = ", ".join(parts)
+                elif display_name:
+                    resolved_label = display_name
+            except (httpx.HTTPError, ValueError):
+                resolved_label = None
+            gps_location_str = sanitize_text(
+                resolved_label or f"{lat:.4f}, {lon:.4f}",
+                max_len=70,
+            )
+
+    gps_line = f"• iPhone GPS: {_format_ts_local(gps_ts, tz_name)}"
+    if gps_location_str:
+        gps_line = f"{gps_line} ({gps_location_str})"
 
     async with conn.execute(
         """
@@ -316,11 +372,27 @@ async def format_system_status(conn: aiosqlite.Connection, settings: Settings) -
     async with conn.execute("SELECT MAX(exported_to_gdrive_at) AS ts FROM daily_reviews") as cur:
         gdrive_ts = (await cur.fetchone())["ts"]
 
-    db_size_str = "in-memory"
+    db_line = "• SQLite databáza: in-memory"
     if settings.database_path != ":memory:":
         db_file = Path(settings.database_path)
-        if db_file.exists():
-            db_size_str = f"{round(os.path.getsize(db_file) / (1024 * 1024), 2)} MB"
+        db_files = [
+            p
+            for p in (db_file, Path(f"{db_file}-wal"), Path(f"{db_file}-shm"))
+            if p.exists()
+        ]
+        if db_files:
+            total_bytes = sum(p.stat().st_size for p in db_files)
+            if total_bytes < 1024 * 1024:
+                db_size_str = f"{max(1, round(total_bytes / 1024))} KB"
+            else:
+                db_size_str = f"{total_bytes / (1024 * 1024):.2f} MB"
+            latest_mtime = max(p.stat().st_mtime for p in db_files)
+            db_updated_str = datetime.fromtimestamp(latest_mtime, tz=UTC).astimezone(tz).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+            db_line = f"• SQLite databáza: {db_size_str} (aktualizovaná: {db_updated_str})"
+        else:
+            db_line = "• SQLite databáza: chýba"
 
     rss_mb = _get_process_rss_mb()
     ram_str = f"{rss_mb} MB" if rss_mb is not None else "n/a"
@@ -328,12 +400,12 @@ async def format_system_status(conn: aiosqlite.Connection, settings: Settings) -
     return "\n".join(
         [
             "🩺 Stav systému LifeTracker",
-            f"• iPhone GPS (Overland): {_format_ts_local(gps_ts, tz_name)}",
-            f"• PC doma (pc-home): {_format_ts_local(pc_map.get('pc-home'), tz_name)}",
-            f"• Notebook v teréne (laptop-field): {_format_ts_local(pc_map.get('laptop-field'), tz_name)}",
+            gps_line,
+            f"• PC: {_format_ts_local(pc_map.get('pc-home'), tz_name)}",
+            f"• Laptop: {_format_ts_local(pc_map.get('laptop-field'), tz_name)}",
             f"• Garmin API sync: {_format_ts_local(garmin_ts, tz_name)}",
             f"• Google Drive export: {_format_ts_local(gdrive_ts, tz_name)}",
-            f"• SQLite databáza: {db_size_str}",
+            db_line,
             f"• RAM procesu: {ram_str}",
         ]
     )

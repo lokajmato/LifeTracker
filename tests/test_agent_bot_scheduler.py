@@ -155,13 +155,37 @@ async def test_telegram_whitelist_and_command_formatters(tmp_path: Path) -> None
     db_path = tmp_path / "bot_fmt.db"
     db = await init_db(str(db_path))
     try:
+        await db.execute(
+            """
+            INSERT INTO known_places (name, place_type, lat, lon, radius_m, created_at, updated_at)
+            VALUES ('Areál Fontána', 'client_site', 49.2295, 19.3052, 300,
+                    '2026-12-03T10:00:00Z', '2026-12-03T10:00:00Z')
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO raw_gps_points (
+                device_id, recorded_at, local_date, lat, lon, horizontal_accuracy_m, received_at
+            ) VALUES ('iphone', '2026-12-03T14:00:00Z', '2026-12-03', 49.2296, 19.3051, 10.0,
+                      '2026-12-03T14:01:00Z')
+            """
+        )
+        await db.commit()
+
         settings = Settings(database_path=str(db_path))
         today_text = await format_today_snapshot(db, settings, target_date="2026-12-03")
         week_text = await format_week_summary(db, settings, as_of_date="2026-12-03")
-        status_text = await format_system_status(db, settings)
+        status_text = await format_system_status(db, settings, enable_nominatim=False)
         assert "Prehľad dňa 2026-12-03" in today_text
         assert "Týždenný prehľad" in week_text
         assert "Stav systému LifeTracker" in status_text
+        assert "• iPhone GPS:" in status_text
+        assert "(Areál Fontána)" in status_text
+        assert "• PC:" in status_text
+        assert "• Laptop:" in status_text
+        assert "PC doma" not in status_text
+        assert "Notebook v teréne" not in status_text
+        assert "aktualizovaná:" in status_text
     finally:
         await db.close()
 
