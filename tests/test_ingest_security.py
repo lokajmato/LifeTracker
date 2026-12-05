@@ -395,3 +395,51 @@ async def test_ingest_pc_strips_url_query_and_fragment(tmp_path: Path) -> None:
             assert row["window_title"] == "localhost:53997/"
             assert "secret123" not in row["url"]
             assert "secret123" not in row["window_title"]
+
+
+async def test_ingest_gps_overland_visit_arrival_and_departure_dates(
+    app_with_client: tuple[FastAPI, httpx.AsyncClient],
+) -> None:
+    """Overland CLVisit payloads extract valid arrival/departure dates and ignore 4001 sentinel."""
+    app, client = app_with_client
+    payload = {
+        "locations": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [18.41285, 49.12215]},
+                "properties": {
+                    "timestamp": "2026-12-05T11:20:00Z",
+                    "horizontal_accuracy": 20.0,
+                    "arrival_date": "2026-12-05T08:39:00Z",
+                    "departure_date": "4001-01-01T00:00:00Z",
+                },
+            },
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [18.41285, 49.12215]},
+                "properties": {
+                    "timestamp": "2026-12-05T11:22:00Z",
+                    "horizontal_accuracy": 20.0,
+                    "arrival_date": "2026-12-05T08:39:00Z",
+                    "departure_date": "2026-12-05T11:15:00Z",
+                },
+            },
+        ]
+    }
+    resp = await client.post(
+        "/ingest/gps",
+        json=payload,
+        headers={"Authorization": f"Bearer {IPHONE_TOKEN}"},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"result": "ok"}
+
+    async with app.state.db.execute(
+        "SELECT recorded_at, motion_json FROM raw_gps_points ORDER BY recorded_at ASC"
+    ) as cur:
+        rows = await cur.fetchall()
+    assert [r["recorded_at"] for r in rows] == [
+        "2026-12-05T08:39:00Z",
+        "2026-12-05T11:15:00Z",
+    ]
+    assert all(r["motion_json"] == '["stationary", "visit"]' for r in rows)

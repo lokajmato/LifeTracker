@@ -52,6 +52,8 @@ class OverlandProperties(BaseModel):
     battery_level: float | None = None
     motion: list[str] | None = None
     wifi: str | None = None
+    arrival_date: str | None = None
+    departure_date: str | None = None
 
 
 class OverlandFeature(BaseModel):
@@ -143,6 +145,24 @@ def _normalize_utc_and_local_date(dt: datetime, tz_name: str) -> tuple[str, str]
     return utc_iso, local_date
 
 
+def _parse_valid_visit_dt(value: str | None) -> datetime | None:
+    """Parse an Overland CLVisit arrival_date/departure_date ignoring distant-past/future sentinels."""
+    if not value or not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if not (2020 <= dt.year <= 2100):
+        return None
+    return dt
+
+
 @router.get("/health")
 async def health() -> dict[str, str]:
     """Minimal liveness endpoint returning no internal metadata."""
@@ -172,6 +192,36 @@ async def ingest_gps(
     for feature in payload.locations:
         lon, lat = feature.geometry.coordinates
         props = feature.properties
+        visit_dts = [
+            dt
+            for dt in (
+                _parse_valid_visit_dt(props.arrival_date),
+                _parse_valid_visit_dt(props.departure_date),
+            )
+            if dt is not None
+        ]
+        if visit_dts:
+            visit_motion_json = json.dumps(["stationary", "visit"])
+            for visit_dt in visit_dts:
+                recorded_at, local_date = _normalize_utc_and_local_date(visit_dt, tz_name)
+                rows.append(
+                    (
+                        device_id,
+                        recorded_at,
+                        local_date,
+                        lat,
+                        lon,
+                        props.horizontal_accuracy,
+                        props.speed,
+                        props.altitude,
+                        props.battery_level,
+                        visit_motion_json,
+                        props.wifi,
+                        received_at,
+                    )
+                )
+            continue
+
         recorded_at, local_date = _normalize_utc_and_local_date(props.timestamp, tz_name)
         motion_json = json.dumps(props.motion) if props.motion is not None else None
         rows.append(

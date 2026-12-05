@@ -235,3 +235,89 @@ def test_significant_mode_stay_and_no_fake_driving_stay() -> None:
     assert len(travels) == 1
     assert travels[0].started_at == stays[0].ended_at
     assert travels[0].ended_at == "2026-12-04T17:34:29Z"
+
+
+def test_single_visit_point_stay_splits_roundtrip_travel() -> None:
+    """Detect a single Overland CLVisit stay (speed=None, motions=()) between drives."""
+    pts = [
+        # Drive from Dolny Kubin to Povazska Bystrica (Danfoss)
+        GPSPoint(
+            "2026-12-05T07:35:11Z",
+            datetime(2026, 12, 5, 7, 35, 11, tzinfo=UTC),
+            49.22422,
+            19.30427,
+            10.0,
+            20.0,
+            ("driving",),
+        ),
+        GPSPoint(
+            "2026-12-05T08:05:15Z",
+            datetime(2026, 12, 5, 8, 5, 15, tzinfo=UTC),
+            49.12991,
+            18.90914,
+            2.0,
+            38.0,
+            ("driving",),
+        ),
+        GPSPoint(
+            "2026-12-05T08:30:35Z",
+            datetime(2026, 12, 5, 8, 30, 35, tzinfo=UTC),
+            49.11978,
+            18.41369,
+            6.0,
+            11.0,
+            ("driving",),
+        ),
+        # Single CLVisit point at Danfoss (speed=None, motions=()) followed by 2h37m gap
+        GPSPoint(
+            "2026-12-05T08:39:11Z",
+            datetime(2026, 12, 5, 8, 39, 11, tzinfo=UTC),
+            49.12215,
+            18.41285,
+            25.0,
+            None,
+            (),
+        ),
+        # Departure driving point 2h37m later + delayed Visit departure ping
+        GPSPoint(
+            "2026-12-05T11:16:44Z",
+            datetime(2026, 12, 5, 11, 16, 44, tzinfo=UTC),
+            49.11674,
+            18.41888,
+            10.0,
+            22.0,
+            ("driving",),
+        ),
+        GPSPoint(
+            "2026-12-05T11:16:53Z",
+            datetime(2026, 12, 5, 11, 16, 53, tzinfo=UTC),
+            49.12238,
+            18.41281,
+            17.0,
+            None,
+            (),
+        ),
+        GPSPoint(
+            "2026-12-05T12:26:13Z",
+            datetime(2026, 12, 5, 12, 26, 13, tzinfo=UTC),
+            49.22930,
+            19.30544,
+            60.0,
+            -1.0,
+            ("walking",),
+        ),
+    ]
+
+    segments = cluster_day_points(pts)
+    stays = [s for s in segments if s.segment_type == "stay"]
+    travels = [s for s in segments if s.segment_type == "travel"]
+
+    assert len(stays) == 1
+    assert stays[0].started_at == "2026-12-05T08:39:11Z"
+    assert stays[0].duration_minutes >= 150
+    assert haversine_meters(stays[0].center_lat or 0, stays[0].center_lon or 0, 49.12215, 18.41285) < 50
+
+    assert len(travels) == 2
+    assert travels[0].ended_at == "2026-12-05T08:39:11Z"
+    assert travels[1].started_at == stays[0].ended_at
+    assert travels[1].ended_at == "2026-12-05T12:26:13Z"

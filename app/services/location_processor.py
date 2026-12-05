@@ -60,6 +60,12 @@ def _is_driving_point(point: GPSPoint) -> bool:
     return any(m in {"driving", "automotive"} for m in point.motions)
 
 
+def _is_visit_or_stationary_point(point: GPSPoint) -> bool:
+    if any(m in {"stationary", "visit"} for m in point.motions):
+        return True
+    return point.speed_mps is None and not point.motions
+
+
 @dataclass(frozen=True)
 class RawSegment:
     """Intermediate stay or travel segment before place/address enrichment."""
@@ -184,11 +190,11 @@ def cluster_day_points(
             effective_end_iso = ongoing_until_utc.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             is_ongoing_tail = True
 
-        # Rule B: in iOS Significant mode, stationary stays often emit no new points until departure.
+        # Rule B: in iOS Significant mode, stationary/CLVisit stays often emit no new points until departure.
         elif (
             j < n
             and not has_driving
-            and (end_idx > i or "stationary" in valid[i].motions)
+            and (end_idx > i or _is_visit_or_stationary_point(valid[i]))
         ):
             dep_pt = next(
                 (
