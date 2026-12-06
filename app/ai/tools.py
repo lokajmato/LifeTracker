@@ -43,6 +43,19 @@ def _now_utc_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _to_local_hhmm(utc_iso: str | None, tz_name: str) -> str | None:
+    """Format a UTC ISO-8601 timestamp in local HH:MM (e.g., Europe/Bratislava)."""
+    if not utc_iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(utc_iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(ZoneInfo(tz_name)).strftime("%H:%M")
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Input Models
 # ---------------------------------------------------------------------------
@@ -620,6 +633,8 @@ class LifeTrackerToolkit:
                         "segment_type": row["segment_type"],
                         "started_at": row["started_at"],
                         "ended_at": row["ended_at"],
+                        "started_local": _to_local_hhmm(row["started_at"], self.tz_name),
+                        "ended_local": _to_local_hhmm(row["ended_at"], self.tz_name),
                         "duration_minutes": row["duration_minutes"],
                         "center_lat": row["center_lat"],
                         "center_lon": row["center_lon"],
@@ -662,6 +677,8 @@ class LifeTrackerToolkit:
                     "device_source": r["device_source"],
                     "started_at": r["started_at"],
                     "ended_at": r["ended_at"],
+                    "started_local": _to_local_hhmm(r["started_at"], self.tz_name),
+                    "ended_local": _to_local_hhmm(r["ended_at"], self.tz_name),
                     "duration_minutes": r["duration_minutes"],
                     "hours": round(int(r["duration_minutes"]) / 60.0, 2),
                     "distance_km": r["distance_km"],
@@ -688,6 +705,7 @@ class LifeTrackerToolkit:
 
         return {
             "local_date": inp.local_date,
+            "timezone": self.tz_name,
             "location_segments": location_segments,
             "ignored_personal_stays_count": ignored_personal_count,
             "pc_summary": pc_summary,

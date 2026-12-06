@@ -332,8 +332,24 @@ async def test_priprava_and_cesta_presun_with_distance_km(tmp_path: Path) -> Non
             "Príprava / výskum": pytest.approx(3.0),
         }
 
+        await db.execute(
+            """
+            INSERT INTO location_segments (
+                local_date, segment_type, started_at, ended_at, duration_minutes,
+                center_lat, center_lon, created_at
+            ) VALUES (
+                '2026-12-06', 'stay', '2026-12-06T07:02:08Z', '2026-12-06T17:12:22Z',
+                610, 49.22944, 19.30486, '2026-12-06T18:00:00Z'
+            )
+            """
+        )
+        await db.commit()
+
         day_details = await toolkit.execute_tool("get_day_details", {"local_date": "2026-12-06"})
         assert day_details["ok"] is True
+        assert day_details["timezone"] == "Europe/Bratislava"
+        assert day_details["location_segments"][0]["started_local"] == "08:02"
+        assert day_details["location_segments"][0]["ended_local"] == "18:12"
         assert day_details["work_entries"][1]["distance_km"] == pytest.approx(60.1)
     finally:
         await db.close()

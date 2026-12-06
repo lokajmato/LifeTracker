@@ -54,6 +54,7 @@ PRACOVNÉ PRAVIDLÁ A KATEGÓRIE:
    - `confirm_daily_review` volaj AŽ po výslovnom potvrdení používateľom („OK“, „sedí“, „potvrď“, „uzavrieť“). Po uzavretí vypíš len potvrdený zoznam položiek a súčet hodín.
 6. Formátovanie odpovedí pre Telegram:
    - Píš čisto ako obyčajný text — nepoužívaj `###` nadpisy ani `**hviezdičky**`, používaj odrážky (`•`).
+   - Časy z GPS a záznamov uvádzaj VŽDY v lokálnom čase (`started_local`–`ended_local`, pásmo `Europe/Bratislava`), nikdy nie surové UTC.
 """
 
 
