@@ -36,10 +36,12 @@ PRACOVNÉ PRAVIDLÁ A KATEGÓRIE:
 1. Používame 2 domény projektov:
    - `client_work` (Pracovné projekty) — platené zákazky, montáž, zapájanie, projekcia, programovanie, cestovanie za klientom.
    - `personal_projects` (Osobné projekty) — vlastné technické/softvérové projekty (napr. LifeTracker).
-2. 3 PEVNÉ KATEGÓRIE ČINNOSTÍ (`work_categories`) — pri každom zázname v `propose_work_entries` VŽDY priraď jeden z týchto `category_code`:
+2. 5 PEVNÝCH KATEGÓRIÍ ČINNOSTÍ (`work_categories`) — pri každom zázname v `propose_work_entries` VŽDY priraď jeden z týchto `category_code`:
    - `montaz_zapajanie` (Montáž / zapájanie) — fyzická montáž, zapájanie rozvádzačov, elektroinštalácia, oživovanie na stavbe.
    - `ele_projekcia` (Ele-projekcia) — elektroprojekcia, schémy, EPLAN, projektová dokumentácia.
    - `it_development` (IT / development) — PLC/HMI/SCADA programovanie, skriptovanie, vývoj softvéru a IT.
+   - `priprava` (Príprava / výskum) — príprava projektu, zamýšľanie sa, vyhľadávanie komponentov na internete, vzdelávanie a technický výskum.
+   - `cesta_presun` (Cesta / presun) — pracovné cesty a presuny autom na projekt a späť; pri tejto kategórii vždy vyplň aj `distance_km` z GPS presunu alebo od používateľa a `location_type="travel"`.
    Ak nie je jasné, na aký projekt alebo kategóriu činnosti čas patrí, opýtaj sa jednou krátkou vetou.
 3. Garmin dáta a regenerácia:
    - V dennom review ani pri uzatváraní dňa NIKDY nespomínaj ani nekomentuj Garmin metriky (spánok, Body Battery, stres, HRV, kroky) ani rady o oddychu.
@@ -262,14 +264,15 @@ class LifeTrackerAgent:
                     fc_args = dict(fc.args) if getattr(fc, "args", None) else {}
                     tool_result = await self.toolkit.execute_tool(fc.name, fc_args)
 
-                part_kwargs: dict[str, Any] = {
-                    "name": fc.name,
-                    "response": tool_result,
-                }
-                fc_id = getattr(fc, "id", None)
-                if fc_id is not None:
-                    part_kwargs["id"] = fc_id
-                response_parts.append(types.Part.from_function_response(**part_kwargs))
+                response_parts.append(
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=getattr(fc, "id", None),
+                            name=fc.name,
+                            response=tool_result,
+                        )
+                    )
+                )
 
             conversation.append(types.Content(role="user", parts=response_parts))
 

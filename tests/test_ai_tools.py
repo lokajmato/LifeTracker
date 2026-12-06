@@ -272,3 +272,68 @@ async def test_fuzzy_split_confirm_personal_place_and_weekly_categorization(
         assert {b["category_code"] for b in breakdown["breakdown"]} == {"robotics_wiring", "travel"}
     finally:
         await db.close()
+
+
+async def test_priprava_and_cesta_presun_with_distance_km(tmp_path: Path) -> None:
+    """Seeded priprava and cesta_presun categories persist and aggregate project distance_km."""
+    db = await init_db(str(tmp_path / "tools_dist.db"))
+    try:
+        toolkit = LifeTrackerToolkit(db)
+        cr = await toolkit.execute_tool(
+            "create_project",
+            {"name": "Danfoss", "domain_code": "client_work"},
+        )
+        assert cr["ok"] is True
+
+        prop = await toolkit.execute_tool(
+            "propose_work_entries",
+            {
+                "local_date": "2026-12-06",
+                "entries": [
+                    {
+                        "domain_code": "client_work",
+                        "project_name": "Danfoss",
+                        "category_code": "priprava",
+                        "duration_minutes": 180,
+                        "location_type": "remote",
+                        "device_source": "laptop-field",
+                        "estimation_method": "fuzzy_split",
+                        "notes": "Vyhľadávanie I/O modulov a príprava zadania",
+                    },
+                    {
+                        "domain_code": "client_work",
+                        "project_name": "Danfoss",
+                        "category_code": "cesta_presun",
+                        "duration_minutes": 75,
+                        "location_type": "travel",
+                        "device_source": "gps",
+                        "estimation_method": "exact_sensor",
+                        "distance_km": 60.1,
+                        "notes": "Presun do DK a späť do ZA",
+                    },
+                ],
+            },
+        )
+        assert prop["ok"] is True
+        assert prop["drafts"][1]["distance_km"] == pytest.approx(60.1)
+
+        conf = await toolkit.execute_tool("confirm_daily_review", {"local_date": "2026-12-06"})
+        assert conf["ok"] is True
+
+        summary = await toolkit.execute_tool(
+            "get_project_summary",
+            {"project_name": "Danfoss", "date_from": "2026-12-06", "date_to": "2026-12-06"},
+        )
+        assert summary["ok"] is True
+        assert summary["confirmed_hours"] == pytest.approx(4.25)
+        assert summary["total_distance_km"] == pytest.approx(60.1)
+        assert summary["by_category"] == {
+            "Cesta / presun": pytest.approx(1.25),
+            "Príprava / výskum": pytest.approx(3.0),
+        }
+
+        day_details = await toolkit.execute_tool("get_day_details", {"local_date": "2026-12-06"})
+        assert day_details["ok"] is True
+        assert day_details["work_entries"][1]["distance_km"] == pytest.approx(60.1)
+    finally:
+        await db.close()

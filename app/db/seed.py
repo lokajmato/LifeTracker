@@ -44,6 +44,20 @@ INITIAL_WORK_CATEGORIES: tuple[tuple[str, str, str, int, int], ...] = (
         1,
         30,
     ),
+    (
+        "priprava",
+        "Príprava / výskum",
+        "Príprava projektu, zamýšľanie sa, vyhľadávanie komponentov, štúdium a R&D na internete",
+        1,
+        40,
+    ),
+    (
+        "cesta_presun",
+        "Cesta / presun",
+        "Cestovanie a presuny autom na projekt a späť vrátane najazdených km",
+        1,
+        50,
+    ),
 )
 
 

@@ -22,7 +22,7 @@ Project time tracking uses **two extensible top-level domains** (`domains` table
 1. `client_work` (*Pracovné projekty*) — paid client projects, commissioning, programming, travel.
 2. `personal_projects` (*Osobné projekty*) — personal engineering projects (such as developing LifeTracker).
 
-Free time / personal places (`known_places.place_type = 'personal'`) and PC browsing/procrastination are excluded from `work_entries` so project totals stay clean, while raw GPS/PC/Garmin telemetry remains available for `/today`, `/inspect`, `/week`, and explicit queries. Three core activity categories (`work_categories`) are seeded out of the box (`montaz_zapajanie`, `ele_projekcia`, `it_development`) for immediate work tagging, while additional categories can still be proposed during the Sunday 19:00 reflection (`thinking_level="HIGH"`) after user approval.
+Free time / personal places (`known_places.place_type = 'personal'`) and PC browsing/procrastination are excluded from `work_entries` so project totals stay clean, while raw GPS/PC/Garmin telemetry remains available for `/today`, `/inspect`, `/week`, and explicit queries. Five core activity categories (`work_categories`) are seeded out of the box (`montaz_zapajanie`, `ele_projekcia`, `it_development`, `priprava`, `cesta_presun`) for immediate work, preparation, and travel/km tagging (`work_entries.distance_km`), while additional categories can still be proposed during the Sunday 19:00 reflection (`thinking_level="HIGH"`) after user approval.
 
 ### Reference Documentation (Read Before Implementing)
 
@@ -31,6 +31,7 @@ Free time / personal places (`known_places.place_type = 'personal'`) and PC brow
 - `docs/03_DATABASE_SCHEMA.md` — SQLite (WAL mode) schema, tables, indexes, seed data, and migration strategy.
 - `docs/04_INTEGRATIONS_SPEC.md` — Exact payload formats and API specs for Overland, ActivityWatch sync (Windows 10/11 + Chrome), Garmin Connect Personal API, Gemini 4 Hydrogen tools, Telegram Bot, and Google Drive export.
 - `docs/05_IMPLEMENTATION_PLAN.md` — Phased build, test, and deployment checklist.
+- `docs/GPS_TUNING_LOG.md` — Append-only GPS & Overland clustering debugging journal and regression index.
 
 ---
 

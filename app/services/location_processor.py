@@ -118,6 +118,7 @@ def _path_distance_meters(points: list[GPSPoint]) -> float:
 def _build_travel_segment(
     slice_points: list[GPSPoint],
     start_override: tuple[datetime, str] | None = None,
+    end_override: tuple[datetime, str] | None = None,
 ) -> RawSegment | None:
     """Build a travel segment from a non-empty point slice if thresholds are met."""
     if len(slice_points) < 2:
@@ -126,7 +127,11 @@ def _build_travel_segment(
     start_iso = slice_points[0].recorded_at
     if start_override is not None and start_override[0] > start_ts:
         start_ts, start_iso = start_override
-    duration_sec = (slice_points[-1].ts - start_ts).total_seconds()
+    end_ts = slice_points[-1].ts
+    end_iso = slice_points[-1].recorded_at
+    if end_override is not None and end_override[0] < end_ts:
+        end_ts, end_iso = end_override
+    duration_sec = (end_ts - start_ts).total_seconds()
     if duration_sec < 60:
         return None
     distance_m = _path_distance_meters(slice_points)
@@ -135,7 +140,7 @@ def _build_travel_segment(
     return RawSegment(
         segment_type="travel",
         started_at=start_iso,
-        ended_at=slice_points[-1].recorded_at,
+        ended_at=end_iso,
         duration_minutes=max(1, round(duration_sec / 60.0)),
         distance_km=round(distance_m / 1000.0, 2),
     )
@@ -157,7 +162,7 @@ def cluster_day_points(
     if n == 0 or (n < 2 and ongoing_until_utc is None):
         return []
 
-    stays_with_bounds: list[tuple[int, int, RawSegment, datetime]] = []
+    stays_with_bounds: list[tuple[int, int, RawSegment, datetime, datetime]] = []
     i = 0
     while i < n:
         j = i + 1
@@ -165,6 +170,8 @@ def cluster_day_points(
             j += 1
 
         end_idx = j - 1
+        effective_start_ts = valid[i].ts
+        effective_start_iso = valid[i].recorded_at
         effective_end_ts = valid[end_idx].ts
         effective_end_iso = valid[end_idx].recorded_at
         cluster = valid[i:j]
@@ -219,24 +226,68 @@ def cluster_day_points(
                         "%Y-%m-%dT%H:%M:%SZ"
                     )
 
-        duration_sec = (effective_end_ts - valid[i].ts).total_seconds()
-        if (end_idx > i or is_ongoing_tail or effective_end_ts > valid[end_idx].ts) and (
-            duration_sec >= STAY_MIN_DURATION_SECONDS
+        # Rule C: iOS CLVisit often emits a single accurate point upon departure after hours of indoor silence.
+        if (
+            not has_driving
+            and (end_idx > i or _is_visit_or_stationary_point(valid[i]))
+            and effective_end_ts == valid[end_idx].ts
         ):
+            min_start_ts = stays_with_bounds[-1][4] if stays_with_bounds else None
+            prev_pt = next(
+                (
+                    p
+                    for p in reversed(all_sorted)
+                    if p.ts < valid[i].ts and (min_start_ts is None or p.ts >= min_start_ts)
+                ),
+                None,
+            )
+            if prev_pt is not None:
+                gap_sec = (valid[i].ts - prev_pt.ts).total_seconds()
+                if gap_sec >= STAY_DEPARTURE_GAP_MIN_SECONDS:
+                    dist_m = haversine_meters(
+                        prev_pt.lat, prev_pt.lon, valid[i].lat, valid[i].lon
+                    )
+                    same_place_radius = max(STAY_RADIUS_M, float(prev_pt.accuracy_m or 0.0))
+                    if dist_m <= same_place_radius:
+                        inferred_start_ts = prev_pt.ts
+                    else:
+                        est_travel_sec = min(gap_sec, max(120.0, dist_m / 10.0))
+                        inferred_start_ts = prev_pt.ts + timedelta(seconds=est_travel_sec)
+                    if min_start_ts is not None:
+                        inferred_start_ts = max(inferred_start_ts, min_start_ts)
+                    if (
+                        inferred_start_ts < effective_start_ts
+                        and (effective_end_ts - inferred_start_ts).total_seconds()
+                        >= STAY_MIN_DURATION_SECONDS
+                    ):
+                        effective_start_ts = inferred_start_ts
+                        effective_start_iso = inferred_start_ts.astimezone(UTC).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        )
+
+        duration_sec = (effective_end_ts - effective_start_ts).total_seconds()
+        if (
+            end_idx > i
+            or is_ongoing_tail
+            or effective_end_ts > valid[end_idx].ts
+            or effective_start_ts < valid[i].ts
+        ) and duration_sec >= STAY_MIN_DURATION_SECONDS:
             stay = RawSegment(
                 segment_type="stay",
-                started_at=valid[i].recorded_at,
+                started_at=effective_start_iso,
                 ended_at=effective_end_iso,
                 duration_minutes=max(1, round(duration_sec / 60.0)),
                 center_lat=float(median([p.lat for p in cluster])),
                 center_lon=float(median([p.lon for p in cluster])),
             )
-            stays_with_bounds.append((i, end_idx, stay, effective_end_ts))
+            stays_with_bounds.append(
+                (i, end_idx, stay, effective_start_ts, effective_end_ts)
+            )
             i = j
         else:
             i += 1
 
-    segments: list[RawSegment] = [stay for _, _, stay, _ in stays_with_bounds]
+    segments: list[RawSegment] = [stay for _, _, stay, _, _ in stays_with_bounds]
 
     if not stays_with_bounds:
         travel = _build_travel_segment(valid)
@@ -245,30 +296,30 @@ def cluster_day_points(
         return segments
 
     # Leading travel before first stay
-    first_start = stays_with_bounds[0][0]
+    first_start, _, first_stay, first_stay_start_ts, _ = stays_with_bounds[0]
     if first_start > 0:
-        travel = _build_travel_segment(valid[0 : first_start + 1])
+        travel = _build_travel_segment(
+            valid[0 : first_start + 1],
+            end_override=(first_stay_start_ts, first_stay.started_at),
+        )
         if travel is not None:
             segments.append(travel)
 
     # Inter-stay travel segments (including boundary points of adjacent stays)
     for idx in range(len(stays_with_bounds) - 1):
-        prev_end = stays_with_bounds[idx][1]
-        prev_stay = stays_with_bounds[idx][2]
-        prev_end_ts = stays_with_bounds[idx][3]
-        next_start = stays_with_bounds[idx + 1][0]
+        _, prev_end, prev_stay, _, prev_end_ts = stays_with_bounds[idx]
+        next_start, _, next_stay, next_start_ts, _ = stays_with_bounds[idx + 1]
         if next_start > prev_end:
             travel = _build_travel_segment(
                 valid[prev_end : next_start + 1],
                 start_override=(prev_end_ts, prev_stay.ended_at),
+                end_override=(next_start_ts, next_stay.started_at),
             )
             if travel is not None:
                 segments.append(travel)
 
     # Trailing travel after last stay
-    last_end = stays_with_bounds[-1][1]
-    last_stay = stays_with_bounds[-1][2]
-    last_end_ts = stays_with_bounds[-1][3]
+    _, last_end, last_stay, _, last_end_ts = stays_with_bounds[-1]
     if last_end < n - 1:
         travel = _build_travel_segment(
             valid[last_end:n],

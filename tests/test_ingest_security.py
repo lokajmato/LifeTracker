@@ -92,7 +92,13 @@ async def test_db_pragmas_seed_idempotency_and_nullable_category(
 
     async with db.execute("SELECT code FROM work_categories ORDER BY sort_order") as cur:
         cat_codes = [row["code"] for row in await cur.fetchall()]
-    assert cat_codes == ["montaz_zapajanie", "ele_projekcia", "it_development"]
+    assert cat_codes == [
+        "montaz_zapajanie",
+        "ele_projekcia",
+        "it_development",
+        "priprava",
+        "cesta_presun",
+    ]
 
     # Re-running migrations and seed must be idempotent.
     assert await run_migrations(db) == []
@@ -100,7 +106,7 @@ async def test_db_pragmas_seed_idempotency_and_nullable_category(
     async with db.execute("SELECT COUNT(*) FROM domains") as cur:
         assert (await cur.fetchone())[0] == 2
     async with db.execute("SELECT COUNT(*) FROM work_categories") as cur:
-        assert (await cur.fetchone())[0] == 3
+        assert (await cur.fetchone())[0] == 5
 
     # Inserting a work_entry with category_id = NULL must succeed.
     domain_id = domains[0]["id"]

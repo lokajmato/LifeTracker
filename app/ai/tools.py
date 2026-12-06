@@ -111,6 +111,7 @@ class WorkEntryDraft(BaseModel):
     estimation_method: Literal["exact_sensor", "fuzzy_split", "manual"] = "fuzzy_split"
     started_at: str | None = Field(default=None, max_length=40)
     ended_at: str | None = Field(default=None, max_length=40)
+    distance_km: float | None = Field(default=None, ge=0.0, le=5000.0)
     notes: str = Field(default="", max_length=500)
 
 
@@ -330,6 +331,10 @@ def get_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
                                 },
                                 "started_at": {"type": "string"},
                                 "ended_at": {"type": "string"},
+                                "distance_km": {
+                                    "type": "number",
+                                    "description": "Najazdené kilometre pre cestu/presun",
+                                },
                                 "notes": {"type": "string"},
                             },
                             "required": ["domain_code", "duration_minutes"],
@@ -482,6 +487,7 @@ class LifeTrackerToolkit:
             SELECT w.status,
                    w.location_type,
                    w.duration_minutes,
+                   w.distance_km,
                    c.code AS category_code,
                    c.display_name_sk AS category_name_sk
             FROM work_entries w
@@ -495,18 +501,23 @@ class LifeTrackerToolkit:
 
         confirmed_min = 0
         draft_min = 0
+        confirmed_distance_km = 0.0
+        draft_distance_km = 0.0
         by_category_min: dict[str, int] = defaultdict(int)
         by_location_min: dict[str, int] = defaultdict(int)
 
         for row in rows:
             mins = int(row["duration_minutes"])
+            dist_km = float(row["distance_km"] or 0.0)
             if row["status"] == "confirmed":
                 confirmed_min += mins
+                confirmed_distance_km += dist_km
                 cat_label = row["category_name_sk"] or "Nezaradené"
                 by_category_min[cat_label] += mins
                 by_location_min[row["location_type"]] += mins
             elif row["status"] == "draft":
                 draft_min += mins
+                draft_distance_km += dist_km
 
         return {
             "project": project["name"],
@@ -515,6 +526,8 @@ class LifeTrackerToolkit:
             "date_to": inp.date_to,
             "confirmed_hours": round(confirmed_min / 60.0, 2),
             "draft_hours": round(draft_min / 60.0, 2),
+            "total_distance_km": round(confirmed_distance_km, 2),
+            "draft_distance_km": round(draft_distance_km, 2),
             "by_category": {k: round(v / 60.0, 2) for k, v in sorted(by_category_min.items())},
             "by_location_type": {k: round(v / 60.0, 2) for k, v in sorted(by_location_min.items())},
         }
@@ -628,7 +641,7 @@ class LifeTrackerToolkit:
             SELECT w.id, d.code AS domain_code, p.name AS project_name,
                    c.code AS category_code, c.display_name_sk AS category_name_sk,
                    w.location_type, w.device_source, w.started_at, w.ended_at,
-                   w.duration_minutes, w.estimation_method, w.status, w.notes
+                   w.duration_minutes, w.distance_km, w.estimation_method, w.status, w.notes
             FROM work_entries w
             JOIN domains d ON d.id = w.domain_id
             LEFT JOIN projects p ON p.id = w.project_id
@@ -651,6 +664,7 @@ class LifeTrackerToolkit:
                     "ended_at": r["ended_at"],
                     "duration_minutes": r["duration_minutes"],
                     "hours": round(int(r["duration_minutes"]) / 60.0, 2),
+                    "distance_km": r["distance_km"],
                     "estimation_method": r["estimation_method"],
                     "status": r["status"],
                     "notes": r["notes"],
@@ -819,6 +833,7 @@ class LifeTrackerToolkit:
                     "started_at": item.started_at,
                     "ended_at": item.ended_at,
                     "duration_minutes": item.duration_minutes,
+                    "distance_km": round(item.distance_km, 2) if item.distance_km is not None else None,
                     "estimation_method": item.estimation_method,
                     "notes": item.notes.strip(),
                 }
@@ -837,9 +852,9 @@ class LifeTrackerToolkit:
                 """
                 INSERT INTO work_entries (
                     local_date, domain_id, project_id, category_id, location_type,
-                    device_source, started_at, ended_at, duration_minutes,
+                    device_source, started_at, ended_at, duration_minutes, distance_km,
                     estimation_method, status, notes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)
                 """,
                 (
                     inp.local_date,
@@ -851,6 +866,7 @@ class LifeTrackerToolkit:
                     row["started_at"],
                     row["ended_at"],
                     row["duration_minutes"],
+                    row["distance_km"],
                     row["estimation_method"],
                     row["notes"],
                     now,
@@ -887,6 +903,7 @@ class LifeTrackerToolkit:
                     "project_name": r["project_name"],
                     "location_type": r["location_type"],
                     "hours": round(r["duration_minutes"] / 60.0, 2),
+                    "distance_km": r["distance_km"],
                     "estimation_method": r["estimation_method"],
                     "notes": r["notes"],
                 }

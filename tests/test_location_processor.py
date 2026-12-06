@@ -321,3 +321,53 @@ def test_single_visit_point_stay_splits_roundtrip_travel() -> None:
     assert travels[0].ended_at == "2026-12-05T08:39:11Z"
     assert travels[1].started_at == stays[0].ended_at
     assert travels[1].ended_at == "2026-12-05T12:26:13Z"
+
+
+def test_departure_emitted_clvisit_after_coarse_arrival_and_long_silence() -> None:
+    """Infer stay from departure CLVisit + coarse arrival anchor (2026-12-06 DK Fontana trace)."""
+    pts = [
+        GPSPoint("2026-12-06T07:02:08Z", datetime(2026, 12, 6, 7, 2, 8, tzinfo=UTC), 49.36108, 19.41636, 15.0, None, ("stationary", "visit")),
+        GPSPoint("2026-12-06T07:03:13Z", datetime(2026, 12, 6, 7, 3, 13, tzinfo=UTC), 49.36596, 19.40986, 33.0, None, ("driving",)),
+        GPSPoint("2026-12-06T07:08:30Z", datetime(2026, 12, 6, 7, 8, 30, tzinfo=UTC), 49.33240, 19.37157, 1887.0, None, ("driving",)),
+        GPSPoint("2026-12-06T07:14:58Z", datetime(2026, 12, 6, 7, 14, 58, tzinfo=UTC), 49.29132, 19.34829, 2477.0, None, ("driving",)),
+        GPSPoint("2026-12-06T07:19:59Z", datetime(2026, 12, 6, 7, 19, 59, tzinfo=UTC), 49.24194, 19.33871, 1682.0, None, ("driving",)),
+        # Coarse arrival anchor at DK Fontana (dropped from valid, kept in all_sorted)
+        GPSPoint("2026-12-06T07:25:25Z", datetime(2026, 12, 6, 7, 25, 25, tzinfo=UTC), 49.22852, 19.30351, 1336.0, None, ("walking",)),
+        # 9h 47m indoor silence, then CLVisit emitted upon departure
+        GPSPoint("2026-12-06T17:12:22Z", datetime(2026, 12, 6, 17, 12, 22, tzinfo=UTC), 49.22944, 19.30486, 27.0, None, ("stationary", "visit")),
+        GPSPoint("2026-12-06T17:15:33Z", datetime(2026, 12, 6, 17, 15, 33, tzinfo=UTC), 49.21493, 19.29109, 1414.0, None, ()),
+        GPSPoint("2026-12-06T17:20:34Z", datetime(2026, 12, 6, 17, 20, 34, tzinfo=UTC), 49.20322, 19.23044, 5.0, 16.0, ("driving",)),
+        GPSPoint("2026-12-06T17:25:35Z", datetime(2026, 12, 6, 17, 25, 35, tzinfo=UTC), 49.18555, 19.17739, 11.0, 20.0, ("driving",)),
+        GPSPoint("2026-12-06T17:31:58Z", datetime(2026, 12, 6, 17, 31, 58, tzinfo=UTC), 49.16603, 19.13502, 2021.0, None, ("driving",)),
+        GPSPoint("2026-12-06T17:37:58Z", datetime(2026, 12, 6, 17, 37, 58, tzinfo=UTC), 49.14719, 19.09931, 2000.0, None, ("driving", "stationary")),
+        GPSPoint("2026-12-06T17:45:15Z", datetime(2026, 12, 6, 17, 45, 15, tzinfo=UTC), 49.10794, 18.96453, 1414.0, None, ("driving",)),
+        GPSPoint("2026-12-06T17:57:00Z", datetime(2026, 12, 6, 17, 57, 0, tzinfo=UTC), 49.13653, 18.84890, 2531.0, None, ("driving",)),
+        GPSPoint("2026-12-06T18:02:56Z", datetime(2026, 12, 6, 18, 2, 56, tzinfo=UTC), 49.20542, 18.73839, 25.0, None, ("walking",)),
+    ]
+
+    segments = cluster_day_points(
+        pts, ongoing_until_utc=datetime(2026, 12, 6, 19, 30, 0, tzinfo=UTC)
+    )
+    stays = [s for s in segments if s.segment_type == "stay"]
+    travels = [s for s in segments if s.segment_type == "travel"]
+
+    assert len(stays) == 2
+    assert stays[0].started_at == "2026-12-06T07:25:25Z"
+    assert stays[0].ended_at == "2026-12-06T17:12:22Z"
+    assert stays[0].duration_minutes == 587
+    assert haversine_meters(stays[0].center_lat or 0, stays[0].center_lon or 0, 49.22944, 19.30486) < 20
+
+    assert stays[1].started_at == "2026-12-06T18:02:56Z"
+    assert stays[1].ended_at == "2026-12-06T19:30:00Z"
+    assert stays[1].duration_minutes == 87
+
+    assert len(travels) == 2
+    assert travels[0].started_at == "2026-12-06T07:02:08Z"
+    assert travels[0].ended_at == "2026-12-06T07:25:25Z"
+    assert travels[0].duration_minutes == 23
+    assert (travels[0].distance_km or 0) > 15.0
+
+    assert travels[1].started_at == "2026-12-06T17:12:22Z"
+    assert travels[1].ended_at == "2026-12-06T18:02:56Z"
+    assert travels[1].duration_minutes == 51
+    assert (travels[1].distance_km or 0) > 40.0
