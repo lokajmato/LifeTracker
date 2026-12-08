@@ -470,3 +470,116 @@ async def test_export_without_daily_review_records_status_timestamp(tmp_path: Pa
         assert "Google Drive export: 2026-12-04 16:00" in status_text
     finally:
         await db.close()
+
+
+async def test_gdrive_exporter_retries_on_broken_pipe_without_duplicate_sheet_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient BrokenPipeError retries with fresh clients and never duplicates Sheet rows."""
+    from app.services import gdrive_exporter as ge_mod
+
+    db_path = tmp_path / "retry.db"
+    token_path = tmp_path / "gdrive_token.json"
+    token_path.write_text('{"token": "ok"}', encoding="utf-8")
+    db = await init_db(str(db_path))
+    try:
+        async with db.execute("SELECT id FROM domains WHERE code = 'client_work'") as cur:
+            domain_id = (await cur.fetchone())["id"]
+        await db.execute(
+            """
+            INSERT INTO work_entries (
+                local_date, domain_id, location_type, device_source,
+                duration_minutes, estimation_method, status, notes, created_at, updated_at
+            ) VALUES (
+                '2026-12-07', ?, 'remote', 'pc-home', 60, 'exact_sensor',
+                'confirmed', 'Test retry', '2026-12-07T20:00:00Z', '2026-12-07T20:00:00Z'
+            )
+            """,
+            (domain_id,),
+        )
+        await db.commit()
+
+        shared_drive_files = _FakeDriveFilesResource()
+        shared_sheets_values = _FakeSheetsValuesResource()
+        attempts = 0
+        closed_services: list[str] = []
+
+        class _ClosableDrive:
+            def __init__(self, fail_once: bool) -> None:
+                self._fail_once = fail_once
+                self._failed = False
+
+            def files(self) -> Any:
+                outer = self
+
+                class _Proxy:
+                    def __getattr__(self, name: str) -> Any:
+                        if outer._fail_once and not outer._failed and name == "list":
+                            outer._failed = True
+                            raise BrokenPipeError(32, "Broken pipe")
+                        return getattr(shared_drive_files, name)
+
+                return _Proxy()
+
+            def close(self) -> None:
+                closed_services.append("drive")
+
+        class _ClosableSheets:
+            def spreadsheets(self) -> Any:
+                class _Spreadsheets:
+                    def values(self) -> _FakeSheetsValuesResource:
+                        return shared_sheets_values
+
+                return _Spreadsheets()
+
+            def close(self) -> None:
+                closed_services.append("sheets")
+
+        class _FakeCreds:
+            expired = False
+            refresh_token = "r"
+            valid = True
+
+        monkeypatch.setattr(
+            ge_mod.Credentials,
+            "from_authorized_user_file",
+            lambda *a, **kw: _FakeCreds(),
+        )
+        monkeypatch.setattr(ge_mod.time, "sleep", lambda _s: None)
+
+        def fake_build(service_name: str, _version: str, **_kwargs: Any) -> Any:
+            nonlocal attempts
+            if service_name == "drive":
+                attempts += 1
+                return _ClosableDrive(fail_once=(attempts == 1))
+            return _ClosableSheets()
+
+        monkeypatch.setattr(ge_mod, "build", fake_build)
+
+        settings = Settings(
+            database_path=str(db_path),
+            gdrive_token_path=str(token_path),
+            gdrive_spreadsheet_name="LifeTracker_Log",
+        )
+        exporter = GoogleDriveExporter(settings)
+
+        run_time = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)
+        res = await exporter.run_nightly_export(db, now_utc=run_time)
+        assert res["status"] == "ok"
+        assert res["exported_rows"] == 1
+        assert attempts == 2
+        assert closed_services == ["drive", "sheets", "drive", "sheets"]
+
+        # Sheet has 1 header row + 1 data row (no duplicates)
+        assert len(shared_sheets_values.rows_by_sheet) == 1
+        rows = next(iter(shared_sheets_values.rows_by_sheet.values()))
+        assert len(rows) == 2
+
+        # A second run builds brand-new clients again (never reuses stale cached ones)
+        res2 = await exporter.run_nightly_export(db, now_utc=run_time)
+        assert res2["status"] == "ok"
+        assert res2["exported_rows"] == 0
+        assert attempts == 3
+    finally:
+        await db.close()

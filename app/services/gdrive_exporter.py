@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+import time
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -279,18 +280,18 @@ class GoogleDriveExporter:
         sheets_service: Any | None = None,
     ) -> None:
         self.settings = settings
-        self._drive_service = drive_service
-        self._sheets_service = sheets_service
+        self._injected_drive = drive_service
+        self._injected_sheets = sheets_service
 
     def is_configured(self) -> bool:
         """Return True if injected services or an OAuth token JSON file exist."""
-        if self._drive_service is not None and self._sheets_service is not None:
+        if self._injected_drive is not None and self._injected_sheets is not None:
             return True
         return Path(self.settings.gdrive_token_path).is_file()
 
-    def _ensure_services_sync(self) -> tuple[Any, Any]:
-        if self._drive_service is not None and self._sheets_service is not None:
-            return self._drive_service, self._sheets_service
+    def _open_services_sync(self) -> tuple[Any, Any, bool]:
+        if self._injected_drive is not None and self._injected_sheets is not None:
+            return self._injected_drive, self._injected_sheets, False
 
         token_path = Path(self.settings.gdrive_token_path)
         if not token_path.is_file():
@@ -312,9 +313,19 @@ class GoogleDriveExporter:
                 "Google Drive OAuth token is invalid and could not be refreshed."
             )
 
-        self._drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
-        self._sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
-        return self._drive_service, self._sheets_service
+        drive = build("drive", "v3", credentials=creds, cache_discovery=False)
+        sheets = build("sheets", "v4", credentials=creds, cache_discovery=False)
+        return drive, sheets, True
+
+    @staticmethod
+    def _close_services_sync(drive: Any, sheets: Any) -> None:
+        for service in (drive, sheets):
+            close_fn = getattr(service, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except OSError:
+                    pass
 
     def _find_file_sync(
         self,
@@ -528,78 +539,118 @@ class GoogleDriveExporter:
         backup_date_str: str,
         db_path: str,
     ) -> dict[str, Any]:
-        drive, sheets = self._ensure_services_sync()
+        remaining_sheet_rows = list(sheet_rows)
+        total_exported_rows = 0
+        max_attempts = 3
 
-        root_folder_id = self._get_or_create_folder_sync(drive, "LifeTracker")
-        daily_folder_id = self._get_or_create_folder_sync(drive, "Daily", parent_id=root_folder_id)
-        backups_folder_id = self._get_or_create_folder_sync(
-            drive, "Backups", parent_id=root_folder_id
-        )
+        for attempt in range(1, max_attempts + 1):
+            drive = None
+            sheets = None
+            owns_services = False
+            try:
+                drive, sheets, owns_services = self._open_services_sync()
 
-        spreadsheet_id = self._get_or_create_spreadsheet_sync(
-            drive,
-            sheets,
-            title=self.settings.gdrive_spreadsheet_name,
-            parent_id=root_folder_id,
-        )
-        exported_rows = self._append_sheet_rows_sync(sheets, spreadsheet_id, sheet_rows)
-
-        month_folders: dict[str, str] = {}
-        for snap_date, md_content, json_content, html_content in snapshots:
-            month_key = snap_date[:7]
-            if month_key not in month_folders:
-                month_folders[month_key] = self._get_or_create_folder_sync(
-                    drive, month_key, parent_id=daily_folder_id
+                root_folder_id = self._get_or_create_folder_sync(drive, "LifeTracker")
+                daily_folder_id = self._get_or_create_folder_sync(
+                    drive, "Daily", parent_id=root_folder_id
                 )
-            month_folder_id = month_folders[month_key]
-            self._upsert_text_file_sync(
-                drive,
-                name=f"{snap_date}.md",
-                parent_id=month_folder_id,
-                content=md_content,
-                mime_type="text/markdown",
-            )
-            self._upsert_text_file_sync(
-                drive,
-                name=f"{snap_date}.json",
-                parent_id=month_folder_id,
-                content=json_content,
-                mime_type="application/json",
-            )
-            self._upsert_text_file_sync(
-                drive,
-                name=f"{snap_date}.html",
-                parent_id=month_folder_id,
-                content=html_content,
-                mime_type="text/html",
-            )
+                backups_folder_id = self._get_or_create_folder_sync(
+                    drive, "Backups", parent_id=root_folder_id
+                )
 
-        backup_uploaded = False
-        backup_filename: str | None = None
-        if db_path != ":memory:" and Path(db_path).is_file():
-            backup_filename = f"lifetracker_{backup_date_str}.db.gz"
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                gz_path = Path(tmp_dir) / backup_filename
-                create_atomic_sqlite_backup(db_path, gz_path)
-                self._upsert_binary_file_sync(
+                spreadsheet_id = self._get_or_create_spreadsheet_sync(
                     drive,
-                    name=backup_filename,
-                    parent_id=backups_folder_id,
-                    file_path=gz_path,
-                    mime_type="application/gzip",
+                    sheets,
+                    title=self.settings.gdrive_spreadsheet_name,
+                    parent_id=root_folder_id,
                 )
-            backup_uploaded = True
+                if remaining_sheet_rows:
+                    exported_now = self._append_sheet_rows_sync(
+                        sheets, spreadsheet_id, remaining_sheet_rows
+                    )
+                    total_exported_rows += exported_now
+                    remaining_sheet_rows = []
 
-        cutoff_date = date.fromisoformat(backup_date_str) - timedelta(days=BACKUP_RETENTION_DAYS)
-        pruned_backups = self._prune_old_backups_sync(drive, backups_folder_id, cutoff_date)
+                month_folders: dict[str, str] = {}
+                for snap_date, md_content, json_content, html_content in snapshots:
+                    month_key = snap_date[:7]
+                    if month_key not in month_folders:
+                        month_folders[month_key] = self._get_or_create_folder_sync(
+                            drive, month_key, parent_id=daily_folder_id
+                        )
+                    month_folder_id = month_folders[month_key]
+                    self._upsert_text_file_sync(
+                        drive,
+                        name=f"{snap_date}.md",
+                        parent_id=month_folder_id,
+                        content=md_content,
+                        mime_type="text/markdown",
+                    )
+                    self._upsert_text_file_sync(
+                        drive,
+                        name=f"{snap_date}.json",
+                        parent_id=month_folder_id,
+                        content=json_content,
+                        mime_type="application/json",
+                    )
+                    self._upsert_text_file_sync(
+                        drive,
+                        name=f"{snap_date}.html",
+                        parent_id=month_folder_id,
+                        content=html_content,
+                        mime_type="text/html",
+                    )
 
-        return {
-            "spreadsheet_id": spreadsheet_id,
-            "exported_rows": exported_rows,
-            "backup_uploaded": backup_uploaded,
-            "backup_filename": backup_filename,
-            "pruned_backups": pruned_backups,
-        }
+                backup_uploaded = False
+                backup_filename: str | None = None
+                if db_path != ":memory:" and Path(db_path).is_file():
+                    backup_filename = f"lifetracker_{backup_date_str}.db.gz"
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        gz_path = Path(tmp_dir) / backup_filename
+                        create_atomic_sqlite_backup(db_path, gz_path)
+                        self._upsert_binary_file_sync(
+                            drive,
+                            name=backup_filename,
+                            parent_id=backups_folder_id,
+                            file_path=gz_path,
+                            mime_type="application/gzip",
+                        )
+                    backup_uploaded = True
+
+                cutoff_date = date.fromisoformat(backup_date_str) - timedelta(
+                    days=BACKUP_RETENTION_DAYS
+                )
+                pruned_backups = self._prune_old_backups_sync(
+                    drive, backups_folder_id, cutoff_date
+                )
+
+                return {
+                    "spreadsheet_id": spreadsheet_id,
+                    "exported_rows": total_exported_rows,
+                    "backup_uploaded": backup_uploaded,
+                    "backup_filename": backup_filename,
+                    "pruned_backups": pruned_backups,
+                }
+            except (
+                BrokenPipeError,
+                ConnectionResetError,
+                ConnectionAbortedError,
+                TimeoutError,
+            ) as exc:
+                if attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    "Transient Google Drive socket error on attempt %d/%d (%s); retrying with fresh client",
+                    attempt,
+                    max_attempts,
+                    exc,
+                )
+                time.sleep(1.0 * attempt)
+            finally:
+                if owns_services:
+                    self._close_services_sync(drive, sheets)
+
+        raise RuntimeError("Unreachable retry loop exit in _export_batch_sync")
 
     async def run_nightly_export(
         self,
